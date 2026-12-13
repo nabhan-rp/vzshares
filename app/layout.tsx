@@ -1,8 +1,10 @@
-import type { Metadata } from 'next';
+import type { Metadata, Viewport } from 'next';
 import { DM_Sans, JetBrains_Mono, Plus_Jakarta_Sans } from 'next/font/google';
 import { AppProviders } from '@/components/AppProviders';
 import { SiteFooter } from '@/components/SiteFooter';
 import { SiteHeader } from '@/components/SiteHeader';
+import { HOST_CATALOG_STATS } from '@/lib/hosts-registry';
+import { buildRootJsonLdGraph, CANONICAL_ORIGIN } from '@/lib/seo-schema';
 import './globals.css';
 
 const plusJakartaSans = Plus_Jakarta_Sans({
@@ -23,25 +25,99 @@ const jetbrainsMono = JetBrains_Mono({
   variable: '--font-jetbrains',
 });
 
+const SITE_TITLE = 'VZ Shares — Multi-Mirror File Sharing & Auto-Failover';
+const SITE_DESC = `Distribusikan berkas paralel ke VZ Files & ${HOST_CATALOG_STATS.total}+ endpoint publik lewat satu tautan shares.vz.gay (alias share.vz.gay). Mendukung unggahan >5 GB Tanpa Batas, Cron Link-Checker, Auto-Failover, dan proteksi paket .vz*.`;
+const OG_BRAND_URL = `${CANONICAL_ORIGIN}/api/og?type=brand`;
+
+export const viewport: Viewport = {
+  width: 'device-width',
+  initialScale: 1,
+  viewportFit: 'cover',
+  themeColor: [
+    { media: '(prefers-color-scheme: light)', color: '#ffffff' },
+    { media: '(prefers-color-scheme: dark)', color: '#0B0E14' },
+  ],
+};
+
 export const metadata: Metadata = {
-  title: 'VZ Shares — Multi-Mirror File Sharing & Cron Link Checker',
-  description:
-    'Layanan berbagi dan distribusi berkas multi-mirror di shares.vz.gay (alias 301 share.vz.gay) ke puluhan hingga ratusan endpoint publik secara paralel dengan cron link-checker dan auto-failover.',
+  metadataBase: new URL(CANONICAL_ORIGIN),
+  title: {
+    default: SITE_TITLE,
+    template: '%s',
+  },
+  description: SITE_DESC,
+  applicationName: 'VZ Shares',
+  keywords: [
+    'VZ Shares',
+    'shares.vz.gay',
+    'share.vz.gay',
+    'multi-mirror file sharing',
+    'parallel file uploader',
+    'auto-failover download links',
+    'cron link checker',
+    'VZ Desk',
+    '.vzdoc',
+    '.vzsheet',
+    'vz.gay',
+  ],
+  authors: [{ name: 'PT Galeri Langkah Bahagia Yuwana (galbay)', url: 'https://vz.gay' }],
+  creator: 'PT Galeri Langkah Bahagia Yuwana (galbay)',
+  publisher: 'PT Galeri Langkah Bahagia Yuwana (galbay)',
+  manifest: '/manifest.webmanifest',
+  icons: {
+    icon: [
+      { url: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' },
+      { url: '/pwa-512x512.png', sizes: '512x512', type: 'image/png' },
+      { url: '/icon.svg', type: 'image/svg+xml' },
+    ],
+    apple: [{ url: '/apple-touch-icon.png', sizes: '180x180', type: 'image/png' }],
+  },
+  appleWebApp: {
+    capable: true,
+    title: 'VZ Shares',
+    statusBarStyle: 'black-translucent',
+  },
+  alternates: {
+    canonical: CANONICAL_ORIGIN,
+    languages: {
+      id: CANONICAL_ORIGIN,
+      en: `${CANONICAL_ORIGIN}/?lang=en`,
+      'x-default': CANONICAL_ORIGIN,
+    },
+  },
   openGraph: {
-    title: 'VZ Shares — Multi-Mirror File Sharing & Cron Link Checker',
-    description:
-      'Sebarkan berkas secara paralel ke 135+ mirror publik dalam satu tautan ringkas dengan pemeriksaan kesehatan tautan otomatis dan auto-failover.',
+    title: SITE_TITLE,
+    description: SITE_DESC,
+    url: CANONICAL_ORIGIN,
+    siteName: 'VZ Shares',
+    locale: 'id_ID',
+    alternateLocale: ['en_US'],
     type: 'website',
+    images: [
+      {
+        url: OG_BRAND_URL,
+        width: 1200,
+        height: 630,
+        type: 'image/png',
+        alt: 'VZ Shares — Multi-Mirror File Sharing & Auto-Failover',
+      },
+    ],
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'VZ Shares — shares.vz.gay',
-    description:
-      'Multi-mirror file sharing & scheduled link-checker with automatic failover at shares.vz.gay.',
+    title: SITE_TITLE,
+    description: SITE_DESC,
+    images: [OG_BRAND_URL],
+  },
+  robots: {
+    index: true,
+    follow: true,
   },
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
+  const rootJsonLd = buildRootJsonLdGraph();
+
   return (
     <html
       lang="id"
@@ -52,6 +128,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         className="flex min-h-screen flex-col bg-white text-slate-900 antialiased dark:bg-[#0B0E14] dark:text-slate-100"
         suppressHydrationWarning
       >
+        <script
+          type="application/ld+json"
+          dangerouslySetInnerHTML={{ __html: JSON.stringify(rootJsonLd) }}
+        />
         <AppProviders>
           <SiteHeader />
           <main className="flex-1">{children}</main>

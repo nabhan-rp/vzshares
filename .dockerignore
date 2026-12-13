@@ -1,0 +1,32 @@
+# Dependencies & build caches
+node_modules/
+.next/
+.open-next/
+.wrangler/
+coverage/
+out/
+dist/
+
+# Version control & local OS noise
+.git/
+.gitignore
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*
+
+# Environment & credentials (never bake secrets into container context)
+.env
+.env.*
+!.env.example
+.dev.vars
+*.pem
+*.key
+
+# Repo-only deployment docs, workflows, infrastructure templates & test suites
+.aistudio/
+.github/
+docs/
+infra/
+CLOUDFLARE_DEPLOY.md
+*.test.ts

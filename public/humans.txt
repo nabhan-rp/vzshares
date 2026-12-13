@@ -1,0 +1,10 @@
+/* TEAM */
+Product: VZ Shares (shares.vz.gay / 301 alias share.vz.gay)
+Operator: PT Galeri Langkah Bahagia Yuwana ("galbay")
+Ecosystem: https://vz.gay
+Services: https://files.vz.gay | https://desk.vz.gay | https://convert.vz.gay | https://accounts.vz.gay
+
+/* AI & CRAWLER MANIFESTS */
+Concise: https://shares.vz.gay/llms.txt | https://shares.vz.gay/llvm.txt
+Full: https://shares.vz.gay/llms-full.txt | https://shares.vz.gay/llvm-full.txt
+Sitemap: https://shares.vz.gay/sitemap.xml

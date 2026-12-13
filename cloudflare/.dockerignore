@@ -1,0 +1,7 @@
+# Exclude Cloudflare Worker source and D1 SQL files when building with ./cloudflare context
+migrations/
+schema.sql
+workers/
+*.sql
+*.md
+.DS_Store

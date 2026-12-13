@@ -17,6 +17,10 @@ function getVaultMasterKey(): Buffer {
     return createHash('sha256').update(raw).digest();
   }
 
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('VAULT_ENCRYPTION_KEY atau SESSION_SECRET wajib dikonfigurasi di produksi.');
+  }
+
   const g = globalThis as unknown as { __vzSharesVaultKey?: Buffer };
   if (!g.__vzSharesVaultKey) {
     g.__vzSharesVaultKey = randomBytes(32);

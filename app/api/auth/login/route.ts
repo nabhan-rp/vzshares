@@ -5,7 +5,9 @@ import {
   generateRandomToken,
   getCookieAttributes,
   getVzAccountsConfig,
+  isRequestHttps,
   OIDC_TX_COOKIE_NAME,
+  sanitizeSafeReturnTo,
   signPayload,
 } from '@/lib/vz-accounts';
 
@@ -15,8 +17,7 @@ export async function GET(req: NextRequest) {
   const { verifier, challenge } = generatePkcePair();
   const state = generateRandomToken(20);
   const nonce = generateRandomToken(20);
-  const returnToRaw = req.nextUrl.searchParams.get('returnTo') || '/';
-  const returnTo = returnToRaw.startsWith('/') && !returnToRaw.startsWith('//') ? returnToRaw : '/';
+  const returnTo = sanitizeSafeReturnTo(req.nextUrl.searchParams.get('returnTo'));
 
   const authorizeUrl = buildVzAccountsAuthorizeUrl({
     issuer: cfg.issuer,
@@ -27,15 +28,23 @@ export async function GET(req: NextRequest) {
     codeChallenge: challenge,
   });
 
-  const txToken = signPayload({
-    state,
-    nonce,
-    verifier,
-    returnTo,
-    exp: Date.now() + 10 * 60_000,
-  });
+  try {
+    const txToken = signPayload({
+      state,
+      nonce,
+      verifier,
+      returnTo,
+      exp: Date.now() + 10 * 60_000,
+    });
 
-  const res = NextResponse.redirect(authorizeUrl);
-  res.cookies.set(OIDC_TX_COOKIE_NAME, txToken, getCookieAttributes(600));
-  return res;
+    const res = NextResponse.redirect(authorizeUrl);
+    res.cookies.set(
+      OIDC_TX_COOKIE_NAME,
+      txToken,
+      getCookieAttributes(600, isRequestHttps(req))
+    );
+    return res;
+  } catch {
+    return NextResponse.redirect(new URL('/?auth=config_error', cfg.appUrl));
+  }
 }

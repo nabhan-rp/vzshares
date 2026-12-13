@@ -649,6 +649,151 @@ test('VZ Desk .vzdesk cloud shortcuts reject untrusted non-vz.gay URLs', async (
   assert.equal(trustedRes.sourceDocId, 'doc-12345');
 });
 
+test('SSO returnTo sanitizer blocks open-redirect tricks while keeping safe relative paths', async () => {
+  const { sanitizeSafeReturnTo } = await import('./vz-accounts');
 
+  assert.equal(sanitizeSafeReturnTo('/hosts?q=gofile'), '/hosts?q=gofile');
+  assert.equal(sanitizeSafeReturnTo('/bundles#recent'), '/bundles#recent');
+  assert.equal(sanitizeSafeReturnTo('//evil.example/phish'), '/');
+  assert.equal(sanitizeSafeReturnTo('/\\evil.example/phish'), '/');
+  assert.equal(sanitizeSafeReturnTo('https://evil.example/steal'), '/');
+  assert.equal(sanitizeSafeReturnTo('/@evil.example'), '/');
+  assert.equal(sanitizeSafeReturnTo('/foo\r\nSet-Cookie: x=1'), '/');
+  assert.equal(sanitizeSafeReturnTo(null), '/');
+});
 
+test('OIDC state consumption rejects replayed authorization callbacks', async () => {
+  const { consumeOidcStateOnce } = await import('./vz-accounts');
+  const uniqueState = `state-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  assert.equal(await consumeOidcStateOnce(uniqueState), true);
+  assert.equal(await consumeOidcStateOnce(uniqueState), false);
+  assert.equal(await consumeOidcStateOnce(''), false);
+});
 
+test('OIDC ID token verification enforces JWKS signature, issuer, audience, exp, and nonce', async () => {
+  const { generateKeyPairSync, createSign } = await import('node:crypto');
+  const { verifyOidcJwtWithJwk } = await import('./vz-accounts');
+
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const pubJwk = { ...publicKey.export({ format: 'jwk' }), kid: 'test-k1', use: 'sig', alg: 'RS256' };
+
+  const signJwt = (header: object, payload: object) => {
+    const h = Buffer.from(JSON.stringify(header)).toString('base64url');
+    const p = Buffer.from(JSON.stringify(payload)).toString('base64url');
+    const signer = createSign('RSA-SHA256');
+    signer.update(`${h}.${p}`);
+    const sig = signer.sign(privateKey).toString('base64url');
+    return `${h}.${p}.${sig}`;
+  };
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const validJwt = signJwt(
+    { alg: 'RS256', kid: 'test-k1', typ: 'JWT' },
+    {
+      iss: 'https://accounts.vz.gay',
+      aud: 'vzshares',
+      sub: 'user-42',
+      nonce: 'nonce-abc',
+      exp: nowSec + 300,
+    }
+  );
+
+  const validRes = verifyOidcJwtWithJwk({
+    idToken: validJwt,
+    keys: [pubJwk],
+    expectedIssuer: 'https://accounts.vz.gay',
+    expectedClientId: 'vzshares',
+    expectedNonce: 'nonce-abc',
+    nowSeconds: nowSec,
+  });
+  assert.equal(validRes.ok, true);
+  if (validRes.ok) assert.equal(validRes.claims.sub, 'user-42');
+
+  const badNonce = verifyOidcJwtWithJwk({
+    idToken: validJwt,
+    keys: [pubJwk],
+    expectedIssuer: 'https://accounts.vz.gay',
+    expectedClientId: 'vzshares',
+    expectedNonce: 'wrong-nonce',
+    nowSeconds: nowSec,
+  });
+  assert.equal(badNonce.ok, false);
+
+  const expiredJwt = signJwt(
+    { alg: 'RS256', kid: 'test-k1' },
+    {
+      iss: 'https://accounts.vz.gay',
+      aud: 'vzshares',
+      sub: 'user-42',
+      nonce: 'nonce-abc',
+      exp: nowSec - 180,
+    }
+  );
+  assert.equal(
+    verifyOidcJwtWithJwk({
+      idToken: expiredJwt,
+      keys: [pubJwk],
+      expectedIssuer: 'https://accounts.vz.gay',
+      expectedClientId: 'vzshares',
+      expectedNonce: 'nonce-abc',
+      nowSeconds: nowSec,
+    }).ok,
+    false
+  );
+
+  const algNoneToken = `${Buffer.from('{"alg":"none"}').toString('base64url')}.${Buffer.from(
+    JSON.stringify({ iss: 'https://accounts.vz.gay', aud: 'vzshares', sub: 'u', nonce: 'n', exp: nowSec + 60 })
+  ).toString('base64url')}.`;
+  assert.equal(
+    verifyOidcJwtWithJwk({
+      idToken: algNoneToken,
+      keys: [pubJwk],
+      expectedIssuer: 'https://accounts.vz.gay',
+      expectedClientId: 'vzshares',
+      expectedNonce: 'n',
+      nowSeconds: nowSec,
+    }).ok,
+    false
+  );
+});
+
+test('Pure-TS OG PNG renderer outputs valid 1200x630 PNG image buffer', async () => {
+  const { renderOgPngBuffer, resolveOgCardContent } = await import('./og-png');
+
+  for (const qs of ['type=brand', 'type=mirror&host=vzfiles', 'type=category&cat=file', 'type=vz']) {
+    const content = resolveOgCardContent(new URLSearchParams(qs));
+    const bytes = renderOgPngBuffer(content);
+    const buf = Buffer.from(bytes);
+
+    // Check 8-byte PNG signature
+    assert.deepEqual(Array.from(buf.subarray(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10]);
+    // Check IHDR chunk dimensions: bytes 16..19 width, 20..23 height
+    assert.equal(buf.toString('ascii', 12, 16), 'IHDR');
+    assert.equal(buf.readUInt32BE(16), 1200);
+    assert.equal(buf.readUInt32BE(20), 630);
+    assert.ok(buf.length > 2000, `Expected non-empty PNG output for ${qs}`);
+  }
+});
+
+test('AI crawler manifests describe VZ Shares accurately without leaking internal infra details', async () => {
+  const { generateLlmsConciseText, generateLlmsFullText } = await import('./ai-crawler-docs');
+  const concise = generateLlmsConciseText();
+  const full = generateLlmsFullText();
+
+  assert.match(concise, /shares\.vz\.gay/);
+  assert.match(concise, /PT Galeri Langkah Bahagia Yuwana/);
+  assert.match(full, /841/);
+  assert.match(full, /\.vzdoc/);
+
+  for (const internalTerm of [
+    'CLOUDFLARE_DEPLOY',
+    'setup-azure-edu',
+    'bicep',
+    'D1_DB',
+    'R2_TRANSIT',
+    'AZURE_CONTAINER_APP',
+  ]) {
+    assert.equal(concise.includes(internalTerm), false, `Concise llms leaked ${internalTerm}`);
+    assert.equal(full.includes(internalTerm), false, `Full llms leaked ${internalTerm}`);
+  }
+});

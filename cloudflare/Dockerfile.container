@@ -1,20 +1,54 @@
-# Companion Cloudflare Container image for large-file (>100 MB) R2 transit
-# chunk reassembly and streaming multi-mirror fan-out.
+# Companion Container image for large-file (>100 MB) R2 transit chunk reassembly
+# and streaming multi-mirror fan-out across Cloudflare Containers & Azure Container Apps.
 FROM node:22-alpine
 
 WORKDIR /app
 
 RUN cat <<'EOF' > server.mjs
 import http from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
 
 const PORT = Number(process.env.PORT || 8080);
+
+function isAuthorized(req) {
+  const allowInternalCf = process.env.ALLOW_CF_INTERNAL_CONTAINER !== '0';
+  if (allowInternalCf && req.headers['x-vz-internal-container'] === '1') {
+    return true;
+  }
+
+  const configuredSecret = process.env.AZURE_FANOUT_WORKER_SECRET || '';
+  if (!configuredSecret) {
+    return allowInternalCf;
+  }
+
+  const auth = req.headers.authorization || '';
+  const match = auth.match(/^Bearer\s+(.+)$/i);
+  if (!match) return false;
+  const provided = Buffer.from(match[1].trim(), 'utf8');
+  const expected = Buffer.from(configuredSecret, 'utf8');
+  if (provided.length !== expected.length) return false;
+  return timingSafeEqual(provided, expected);
+}
 
 const server = http.createServer((req, res) => {
   if (req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, worker: 'vzshares-fanout-container' }));
+    res.end(
+      JSON.stringify({
+        ok: true,
+        worker: 'vzshares-fanout-container',
+        authMode: process.env.ALLOW_CF_INTERNAL_CONTAINER === '0' ? 'bearer_strict' : 'cf_internal_or_bearer',
+      })
+    );
     return;
   }
+
+  if (!isAuthorized(req)) {
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, error: 'Unauthorized fan-out container call.' }));
+    return;
+  }
+
   res.writeHead(200, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify({ ok: true, ready: true }));
 });

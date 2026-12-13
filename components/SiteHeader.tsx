@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { useApp, type ThemeMode } from './AppProviders';
+import { PWAInstallButton } from './PWAInstallButton';
 
 export function SiteHeader() {
   const pathname = usePathname();
@@ -160,12 +161,15 @@ export function SiteHeader() {
               )}
             </button>
 
+            {/* PWA Install Button (hidden in standalone / unsupported) */}
+            <PWAInstallButton />
+
             {/* Primary Account Action */}
             {user ? (
               <button
                 type="button"
                 onClick={() => setAccountModalOpen(true)}
-                className="flex h-9 items-center gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 text-sm font-medium text-slate-900 transition-colors hover:bg-slate-100 dark:border-[#232732] dark:bg-[#171B24] dark:text-slate-100 dark:hover:bg-[#1F2532]"
+                className="flex h-9 items-center gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 text-sm font-medium text-slate-900 transition-colors hover:bg-slate-100 whitespace-nowrap shrink-0 dark:border-[#232732] dark:bg-[#171B24] dark:text-slate-100 dark:hover:bg-[#1F2532]"
               >
                 <User className="h-4 w-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
                 <span className="max-w-[110px] truncate">{user.name}</span>
@@ -174,7 +178,7 @@ export function SiteHeader() {
               <button
                 type="button"
                 onClick={() => setAccountModalOpen(true)}
-                className="flex h-9 items-center gap-2 rounded-md bg-blue-600 px-3.5 text-sm font-medium text-white transition-colors hover:bg-blue-700 dark:bg-blue-600 dark:hover:bg-blue-500"
+                className="flex h-9 items-center gap-2 rounded-md bg-blue-600 px-3.5 text-sm font-medium text-white transition-colors hover:bg-blue-700 whitespace-nowrap shrink-0 dark:bg-blue-600 dark:hover:bg-blue-500"
               >
                 <LogIn className="h-4 w-4" aria-hidden="true" />
                 <span>{t('Masuk VZ', 'Sign in')}</span>

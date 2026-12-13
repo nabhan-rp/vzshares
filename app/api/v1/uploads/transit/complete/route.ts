@@ -4,6 +4,7 @@ import {
   assembleAndPurgeTransitSession,
   authenticateBearerToken,
   getDecryptedHostKeysForUser,
+  getTransitSession,
   purgeTransitSessionNow,
 } from '@/lib/account-vault';
 import { fanoutUploadToMirrors } from '@/lib/mirror-connectors';
@@ -40,6 +41,20 @@ export async function POST(req: NextRequest) {
   const uploadId = (body.uploadId || '').trim();
   if (!uploadId) {
     return NextResponse.json({ error: 'uploadId diperlukan.' }, { status: 400 });
+  }
+
+  const existingSession = await getTransitSession(uploadId);
+  if (!existingSession || existingSession.status !== 'staging') {
+    return NextResponse.json(
+      { error: 'Potongan berkas belum lengkap atau sesi transit kedaluwarsa.' },
+      { status: 400 }
+    );
+  }
+  if (existingSession.ownerSub && existingSession.ownerSub !== ownerSub) {
+    return NextResponse.json(
+      { error: 'Anda tidak memiliki izin menyelesaikan sesi unggahan ini.' },
+      { status: 403 }
+    );
   }
 
   const assembled = await assembleAndPurgeTransitSession(uploadId);

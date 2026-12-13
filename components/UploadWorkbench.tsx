@@ -96,6 +96,7 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
   const [vzInspection, setVzInspection] = useState<VzPackageInspectionResult | null>(null);
   const [wrapVzZipManualOverride, setWrapVzZipManualOverride] = useState<boolean | null>(null);
   const vzInspectSeqRef = useRef(0);
+  const handleFilePickedRef = useRef<(file: File | null) => void>(() => {});
 
   // Manual links mode state
   const [manualRows, setManualRows] = useState<ManualMirrorRow[]>([
@@ -307,6 +308,140 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
       }
     })();
   };
+
+  useEffect(() => {
+    handleFilePickedRef.current = handleFilePicked;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let active = true;
+    const params = new URLSearchParams(window.location.search);
+    const hostParam = params.get('host');
+    const modeParam = params.get('mode');
+    const shareTargetId = params.get('shareTarget');
+
+    Promise.resolve().then(async () => {
+      if (!active) return;
+
+      if (modeParam === 'links' || modeParam === 'file') {
+        setMode(modeParam);
+      }
+
+      if (hostParam && HOST_MAP[hostParam]) {
+        const targetHost = HOST_MAP[hostParam];
+        if (targetHost.liveConnector) {
+          setMode('file');
+          setActiveProfileId('custom');
+          setSelectedHostIds((prev) =>
+            Array.from(new Set([targetHost.id, ...prev])).slice(0, MAX_PARALLEL_SELECT)
+          );
+        } else {
+          setMode('links');
+          setManualRows((prev) => {
+            const firstEmpty = prev.findIndex((r) => !r.url.trim());
+            if (firstEmpty >= 0) {
+              return prev.map((r, i) =>
+                i === firstEmpty ? { ...r, url: `https://${targetHost.domain}/` } : r
+              );
+            }
+            return [{ id: `r-${Date.now()}`, url: `https://${targetHost.domain}/` }, ...prev];
+          });
+        }
+      }
+
+      if (shareTargetId && 'indexedDB' in window) {
+        try {
+          const payload = await new Promise<{
+            id: string;
+            title?: string;
+            text?: string;
+            url?: string;
+            files?: Array<{
+              name: string;
+              type: string;
+              lastModified: number;
+              buffer: ArrayBuffer;
+            }>;
+          } | null>((resolve) => {
+            const openReq = window.indexedDB.open('vzshares-pwa-share', 1);
+            openReq.onupgradeneeded = () => {
+              const db = openReq.result;
+              if (!db.objectStoreNames.contains('pending_shares')) {
+                db.createObjectStore('pending_shares', { keyPath: 'id' });
+              }
+            };
+            openReq.onsuccess = () => {
+              const db = openReq.result;
+              const tx = db.transaction('pending_shares', 'readwrite');
+              const store = tx.objectStore('pending_shares');
+              const getReq = store.get(shareTargetId);
+              getReq.onsuccess = () => {
+                const record = getReq.result ?? null;
+                if (record) store.delete(shareTargetId);
+                resolve(record);
+              };
+              getReq.onerror = () => resolve(null);
+              tx.oncomplete = () => db.close();
+            };
+            openReq.onerror = () => resolve(null);
+          });
+
+          if (active && payload) {
+            if (payload.title) setTitle(payload.title);
+            if (payload.files && payload.files.length > 0) {
+              const first = payload.files[0];
+              const reconstructed = new File([first.buffer], first.name, {
+                type: first.type || 'application/octet-stream',
+                lastModified: first.lastModified || Date.now(),
+              });
+              setMode('file');
+              handleFilePickedRef.current(reconstructed);
+            } else if (payload.url || payload.text) {
+              const sharedText = payload.url || payload.text || '';
+              const urlMatch = sharedText.match(/https?:\/\/[^\s]+/i);
+              if (urlMatch) {
+                setMode('links');
+                setManualRows((prev) => [{ id: `r-${Date.now()}`, url: urlMatch[0] }, ...prev.slice(1)]);
+              } else {
+                setNotes(sharedText);
+              }
+            }
+          }
+        } catch {
+          // Ignore malformed share target payload
+        }
+        window.history.replaceState(null, '', window.location.pathname);
+      }
+    });
+
+    const navWin = window as Window & {
+      launchQueue?: {
+        setConsumer: (
+          consumer: (launchParams: {
+            files?: Array<{ getFile: () => Promise<File> }>;
+          }) => void
+        ) => void;
+      };
+    };
+
+    navWin.launchQueue?.setConsumer((launchParams) => {
+      const firstHandle = launchParams.files?.[0];
+      if (!firstHandle) return;
+      firstHandle
+        .getFile()
+        .then((file) => {
+          if (!active) return;
+          setMode('file');
+          handleFilePickedRef.current(file);
+        })
+        .catch(() => {});
+    });
+
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const addManualRow = () => {
     setManualRows((prev) => [...prev, { id: `r-${Date.now()}-${prev.length}`, url: '' }]);

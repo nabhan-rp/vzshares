@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="vzBg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A" />
+      <stop offset="100%" stop-color="#0B0E14" />
+    </linearGradient>
+    <linearGradient id="vzStroke" x1="112" y1="112" x2="400" y2="400" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="55%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#10B981" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#vzBg)" />
+  <rect x="20" y="20" width="472" height="472" rx="96" stroke="#1E293B" stroke-width="6" />
+  <line x1="158" y1="256" x2="342" y2="156" stroke="url(#vzStroke)" stroke-width="28" stroke-linecap="round" />
+  <line x1="158" y1="256" x2="342" y2="356" stroke="url(#vzStroke)" stroke-width="28" stroke-linecap="round" />
+  <line x1="158" y1="256" x2="356" y2="256" stroke="#38BDF8" stroke-width="22" stroke-linecap="round" stroke-opacity="0.85" />
+  <circle cx="158" cy="256" r="46" fill="#2563EB" stroke="#93C5FD" stroke-width="10" />
+  <circle cx="344" cy="156" r="38" fill="#1D4ED8" stroke="#60A5FA" stroke-width="10" />
+  <circle cx="356" cy="256" r="34" fill="#0EA5E9" stroke="#7DD3FC" stroke-width="10" />
+  <circle cx="344" cy="356" r="38" fill="#059669" stroke="#34D399" stroke-width="10" />
+</svg>

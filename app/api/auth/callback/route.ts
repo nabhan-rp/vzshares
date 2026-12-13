@@ -1,10 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
+  consumeOidcStateOnce,
   getCookieAttributes,
   getVzAccountsConfig,
+  isRequestHttps,
   OIDC_TX_COOKIE_NAME,
+  sanitizeSafeReturnTo,
   SESSION_COOKIE_NAME,
   signPayload,
+  verifyOidcIdTokenAndNonce,
   verifySignedPayload,
   type VzSessionUser,
 } from '@/lib/vz-accounts';
@@ -18,21 +22,33 @@ interface OidcTx {
 }
 
 export async function GET(req: NextRequest) {
+  const cfg = getVzAccountsConfig(req.nextUrl.origin);
+  const secureCtx = isRequestHttps(req);
+
+  const redirectAndClearTx = (targetPath: string) => {
+    const res = NextResponse.redirect(new URL(targetPath, cfg.appUrl));
+    res.cookies.set(OIDC_TX_COOKIE_NAME, '', getCookieAttributes(0, secureCtx));
+    return res;
+  };
+
   const code = req.nextUrl.searchParams.get('code');
   const state = req.nextUrl.searchParams.get('state');
   const error = req.nextUrl.searchParams.get('error');
 
   if (error || !code || !state) {
-    return NextResponse.redirect(new URL('/?auth=cancelled', req.nextUrl.origin));
+    return redirectAndClearTx('/?auth=cancelled');
   }
 
   const txCookie = req.cookies.get(OIDC_TX_COOKIE_NAME)?.value;
   const tx = verifySignedPayload<OidcTx>(txCookie);
   if (!tx || Date.now() > tx.exp || tx.state !== state) {
-    return NextResponse.redirect(new URL('/?auth=state_invalid', req.nextUrl.origin));
+    return redirectAndClearTx('/?auth=state_invalid');
   }
 
-  const cfg = getVzAccountsConfig(req.nextUrl.origin);
+  const firstUse = await consumeOidcStateOnce(tx.state);
+  if (!firstUse) {
+    return redirectAndClearTx('/?auth=state_reused');
+  }
 
   try {
     const body = new URLSearchParams({
@@ -54,12 +70,33 @@ export async function GET(req: NextRequest) {
     });
 
     if (!tokenRes.ok) {
-      return NextResponse.redirect(new URL('/?auth=token_failed', req.nextUrl.origin));
+      return redirectAndClearTx('/?auth=token_failed');
     }
 
-    const tokenJson = (await tokenRes.json()) as { access_token?: string };
+    const tokenJson = (await tokenRes.json()) as {
+      access_token?: string;
+      id_token?: string;
+    };
     if (!tokenJson.access_token) {
-      return NextResponse.redirect(new URL('/?auth=token_missing', req.nextUrl.origin));
+      return redirectAndClearTx('/?auth=token_missing');
+    }
+
+    // Verify OIDC ID token signature (JWKS) + iss + aud + exp + nonce whenever issued
+    // and enforce id_token presence in production environments.
+    let verifiedSub: string | undefined;
+    if (tokenJson.id_token) {
+      const verified = await verifyOidcIdTokenAndNonce({
+        idToken: tokenJson.id_token,
+        issuer: cfg.issuer,
+        clientId: cfg.clientId,
+        expectedNonce: tx.nonce,
+      });
+      if (!verified.ok) {
+        return redirectAndClearTx('/?auth=id_token_invalid');
+      }
+      verifiedSub = verified.claims.sub;
+    } else if (process.env.NODE_ENV === 'production') {
+      return redirectAndClearTx('/?auth=id_token_missing');
     }
 
     const userInfoRes = await fetch(`${cfg.issuer}/oauth/userinfo`, {
@@ -68,7 +105,7 @@ export async function GET(req: NextRequest) {
     });
 
     if (!userInfoRes.ok) {
-      return NextResponse.redirect(new URL('/?auth=userinfo_failed', req.nextUrl.origin));
+      return redirectAndClearTx('/?auth=userinfo_failed');
     }
 
     const profile = (await userInfoRes.json()) as {
@@ -79,8 +116,12 @@ export async function GET(req: NextRequest) {
       picture?: string;
     };
 
+    if (!profile.sub || (verifiedSub && profile.sub !== verifiedSub)) {
+      return redirectAndClearTx('/?auth=sub_mismatch');
+    }
+
     const user: VzSessionUser = {
-      sub: profile.sub || `vz-${Date.now()}`,
+      sub: verifiedSub || profile.sub,
       name: profile.name || profile.preferred_username || 'Pengguna VZ',
       email: profile.email || '',
       picture: profile.picture,
@@ -92,12 +133,12 @@ export async function GET(req: NextRequest) {
       exp: Date.now() + 7 * 86_400_000,
     });
 
-    const target = tx.returnTo.startsWith('/') ? tx.returnTo : '/';
-    const res = NextResponse.redirect(new URL(target, req.nextUrl.origin));
-    res.cookies.set(SESSION_COOKIE_NAME, sessionToken, getCookieAttributes(7 * 86_400));
-    res.cookies.delete(OIDC_TX_COOKIE_NAME);
+    const target = sanitizeSafeReturnTo(tx.returnTo);
+    const res = NextResponse.redirect(new URL(target, cfg.appUrl));
+    res.cookies.set(SESSION_COOKIE_NAME, sessionToken, getCookieAttributes(7 * 86_400, secureCtx));
+    res.cookies.set(OIDC_TX_COOKIE_NAME, '', getCookieAttributes(0, secureCtx));
     return res;
   } catch {
-    return NextResponse.redirect(new URL('/?auth=error', req.nextUrl.origin));
+    return redirectAndClearTx('/?auth=error');
   }
 }

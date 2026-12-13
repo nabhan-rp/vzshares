@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
+  getCookieAttributes,
   getSessionFromRequest,
   isPreviewWorkspaceAllowed,
+  isRequestHttps,
   isSameOriginMutation,
   SESSION_COOKIE_NAME,
 } from '@/lib/vz-accounts';
@@ -20,6 +22,6 @@ export async function DELETE(req: NextRequest) {
     return NextResponse.json({ error: 'Origin tidak valid.' }, { status: 403 });
   }
   const res = NextResponse.json({ ok: true });
-  res.cookies.delete(SESSION_COOKIE_NAME);
+  res.cookies.set(SESSION_COOKIE_NAME, '', getCookieAttributes(0, isRequestHttps(req)));
   return res;
 }

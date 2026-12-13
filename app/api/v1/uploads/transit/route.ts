@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import {
   abortTransitSession,
   authenticateBearerToken,
+  getTransitSession,
   initTransitSession,
   storeTransitChunk,
 } from '@/lib/account-vault';
@@ -102,11 +103,21 @@ export async function PUT(req: NextRequest) {
   if (!bearer && !isSameOriginMutation(req)) {
     return NextResponse.json({ error: 'Origin tidak valid.' }, { status: 403 });
   }
+  const user = getSessionFromRequest(req);
+  const callerSub = bearer?.ownerSub ?? user?.sub ?? null;
 
   const uploadId = req.nextUrl.searchParams.get('uploadId') || '';
   const chunkIndex = Number(req.nextUrl.searchParams.get('chunkIndex'));
   if (!uploadId || !Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= MAX_R2_UPLOAD_PARTS) {
     return NextResponse.json({ error: 'Parameter uploadId atau chunkIndex tidak valid.' }, { status: 400 });
+  }
+
+  const existingSession = await getTransitSession(uploadId);
+  if (!existingSession || existingSession.status !== 'staging') {
+    return NextResponse.json({ error: 'Sesi unggahan tidak ditemukan atau sudah selesai.' }, { status: 404 });
+  }
+  if (existingSession.ownerSub && existingSession.ownerSub !== callerSub) {
+    return NextResponse.json({ error: 'Anda tidak memiliki izin mengakses sesi unggahan ini.' }, { status: 403 });
   }
 
   const rawBytes = Buffer.from(await req.arrayBuffer());

@@ -1,9 +1,48 @@
 import Link from 'next/link';
+import type { Metadata } from 'next';
 import { ShareDownloadView } from '@/components/ShareDownloadView';
+import { CANONICAL_ORIGIN } from '@/lib/seo-schema';
 import { toPublicBundle } from '@/lib/shares-core';
 import { getRawBundle } from '@/lib/shares-store';
 
 export const dynamic = 'force-dynamic';
+
+export async function generateMetadata({
+  params,
+}: {
+  params: Promise<{ slug: string }>;
+}): Promise<Metadata> {
+  const { slug } = await params;
+  const raw = getRawBundle(slug);
+  const title = raw ? `${raw.title} · VZ Shares` : 'Bundel Mirror Tidak Ditemukan · VZ Shares';
+  const description = raw
+    ? `Unduh ${raw.fileName} melalui ${raw.mirrors.length} mirror dengan pemeriksaan tautan aktif & auto-failover.`
+    : 'Tautan bundel multi-mirror VZ Shares.';
+
+  return {
+    title,
+    description,
+    robots: {
+      index: false,
+      follow: false,
+      noarchive: true,
+    },
+    openGraph: {
+      title,
+      description,
+      type: 'website',
+      images: [
+        {
+          url: `${CANONICAL_ORIGIN}/api/og?type=brand`,
+          width: 1200,
+          height: 630,
+          type: 'image/png',
+          alt: title,
+        },
+      ],
+    },
+  };
+}
 
 export default async function ShareSlugPage({
   params,

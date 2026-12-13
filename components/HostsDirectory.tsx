@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
 import {
   Activity,
   Check,
@@ -257,6 +258,25 @@ export function HostsDirectory() {
         })}
       </div>
 
+      {/* Category SEO Directory Links */}
+      <nav
+        aria-label={t('Jelajahi halaman kategori mirror', 'Browse mirror category pages')}
+        className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-slate-600 dark:text-slate-400"
+      >
+        <span className="font-medium text-slate-500 dark:text-slate-500">
+          {t('Halaman Kategori:', 'Category Pages:')}
+        </span>
+        {(['file', 'temp', 'image', 'video', 'multi'] as HostCategory[]).map((catKey) => (
+          <Link
+            key={catKey}
+            href={`/hosts/category/${catKey}`}
+            className="font-medium text-blue-600 hover:underline dark:text-blue-400"
+          >
+            {categoryLabels[catKey]}
+          </Link>
+        ))}
+      </nav>
+
       {savedNotice && (
         <div
           role="status"
@@ -429,7 +449,12 @@ export function HostsDirectory() {
                   >
                     <td className="px-4 py-3">
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-medium text-slate-900 dark:text-white">
-                        <span>{host.name}</span>
+                        <Link
+                          href={`/hosts/${host.id}`}
+                          className="hover:text-blue-600 hover:underline dark:hover:text-blue-400"
+                        >
+                          {host.name}
+                        </Link>
                         {isVz && (
                           <span className="font-mono text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
                             · {t('Ekosistem VZ', 'VZ Ecosystem')}

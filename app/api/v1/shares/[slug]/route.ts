@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { authenticateBearerToken } from '@/lib/account-vault';
 import { toPublicBundle } from '@/lib/shares-core';
 import { deleteBundle, getRawBundle, verifyPassphrase } from '@/lib/shares-store';
 import { getSessionFromRequest, isSameOriginMutation } from '@/lib/vz-accounts';
@@ -66,7 +67,8 @@ export async function DELETE(
   req: NextRequest,
   context: { params: Promise<{ slug: string }> }
 ) {
-  if (!isSameOriginMutation(req)) {
+  const bearer = await authenticateBearerToken(req.headers.get('authorization'));
+  if (!bearer && !isSameOriginMutation(req)) {
     return NextResponse.json({ error: 'Permintaan lintas origin ditolak.' }, { status: 403 });
   }
 
@@ -77,7 +79,8 @@ export async function DELETE(
   }
 
   const user = getSessionFromRequest(req);
-  if (raw.ownerSub && raw.ownerSub !== 'vz-public' && raw.ownerSub !== user?.sub) {
+  const callerSub = bearer?.ownerSub ?? user?.sub ?? null;
+  if (raw.ownerSub && raw.ownerSub !== 'vz-public' && raw.ownerSub !== callerSub) {
     return NextResponse.json({ error: 'Anda tidak memiliki izin menghapus bundel ini.' }, { status: 403 });
   }
 

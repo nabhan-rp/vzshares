@@ -678,7 +678,7 @@ export async function purgeTransitSessionNow(uploadId: string): Promise<boolean>
 export async function abortTransitSession(uploadId: string, ownerSub: string | null): Promise<boolean> {
   const session = await getTransitSession(uploadId);
   if (!session) return false;
-  if (session.ownerSub && ownerSub && session.ownerSub !== ownerSub) {
+  if (session.ownerSub && session.ownerSub !== ownerSub) {
     return false;
   }
   return purgeTransitSessionNow(uploadId);

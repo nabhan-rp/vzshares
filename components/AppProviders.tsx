@@ -2,6 +2,8 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import type { VzSessionUser } from '@/lib/vz-accounts';
+import { OfflineIndicator } from './OfflineIndicator';
+import { PwaRegistry } from './PwaRegistry';
 
 export type ThemeMode = 'system' | 'light' | 'dark';
 export type Locale = 'id' | 'en';
@@ -175,6 +177,8 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
         t,
       }}
     >
+      <PwaRegistry />
+      <OfflineIndicator />
       {children}
     </AppContext.Provider>
   );
