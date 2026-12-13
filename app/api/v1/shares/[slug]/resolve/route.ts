@@ -1,13 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { selectPrimaryFailoverMirror, validateSafePublicUrl } from '@/lib/shares-core';
-import { getRawBundle, incrementBundleDownloads, verifyPassphrase } from '@/lib/shares-store';
+import {
+  getRawBundleAsync,
+  incrementBundleDownloadsAsync,
+  verifyPassphrase,
+} from '@/lib/shares-store';
 
 export async function GET(
   req: NextRequest,
   context: { params: Promise<{ slug: string }> }
 ) {
   const { slug } = await context.params;
-  const raw = getRawBundle(slug);
+  const raw = await getRawBundleAsync(slug);
   if (!raw) {
     return NextResponse.json({ error: 'Bundel tidak ditemukan.' }, { status: 404 });
   }
@@ -30,7 +34,7 @@ export async function GET(
     return NextResponse.json({ error: 'URL mirror tidak valid.' }, { status: 502 });
   }
 
-  const downloads = incrementBundleDownloads(slug);
+  const downloads = await incrementBundleDownloadsAsync(slug);
   const shouldRedirect = req.nextUrl.searchParams.get('redirect') === '1';
 
   if (shouldRedirect) {

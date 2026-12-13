@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { useApp } from './AppProviders';
 
 export function SiteFooter() {
-  const { t } = useApp();
+  const { setLegalModal, t } = useApp();
 
   return (
     <footer className="mt-auto border-t border-slate-200 bg-slate-50/70 dark:border-[#232732] dark:bg-[#0B0E14]">
@@ -40,12 +40,20 @@ export function SiteFooter() {
             <a href="https://files.vz.gay" target="_blank" rel="noopener noreferrer" className="hover:text-slate-900 dark:hover:text-white">
               VZ Files
             </a>
-            <a href="https://vz.gay/legal/terms" target="_blank" rel="noopener noreferrer" className="hover:text-slate-900 dark:hover:text-white">
+            <button
+              type="button"
+              onClick={() => setLegalModal('terms')}
+              className="cursor-pointer hover:text-slate-900 hover:underline dark:hover:text-white"
+            >
               {t('Ketentuan', 'Terms')}
-            </a>
-            <a href="https://vz.gay/legal/privacy" target="_blank" rel="noopener noreferrer" className="hover:text-slate-900 dark:hover:text-white">
+            </button>
+            <button
+              type="button"
+              onClick={() => setLegalModal('privacy')}
+              className="cursor-pointer hover:text-slate-900 hover:underline dark:hover:text-white"
+            >
               {t('Privasi', 'Privacy')}
-            </a>
+            </button>
             <a href="https://vz.gay/legal/abuse" target="_blank" rel="noopener noreferrer" className="hover:text-slate-900 dark:hover:text-white">
               {t('Laporkan Penyalahgunaan', 'Report Abuse')}
             </a>

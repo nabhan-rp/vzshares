@@ -4,7 +4,7 @@ import { authenticateBearerToken, getDecryptedHostKeysForUser } from '@/lib/acco
 import { HOST_MAP } from '@/lib/hosts-registry';
 import { fanoutUploadToMirrors, probeBundleMirrors } from '@/lib/mirror-connectors';
 import { validateSafePublicUrl, type MirrorEntry } from '@/lib/shares-core';
-import { createBundle, getCronSnapshot, listBundles } from '@/lib/shares-store';
+import { createBundleAsync, getCronSnapshotAsync, listBundlesAsync } from '@/lib/shares-store';
 import {
   computeEffectiveUploadLimit,
   DIRECT_WORKER_MAX_BYTES,
@@ -21,11 +21,14 @@ export async function GET(req: NextRequest) {
   const bearer = await authenticateBearerToken(req.headers.get('authorization'));
   const user = getSessionFromRequest(req);
   const effectiveSub = bearer?.ownerSub ?? user?.sub ?? null;
-  const bundles = listBundles(mineOnly && effectiveSub ? effectiveSub : null);
+  const [bundles, cron] = await Promise.all([
+    listBundlesAsync(mineOnly && effectiveSub ? effectiveSub : null),
+    getCronSnapshotAsync(),
+  ]);
 
   return NextResponse.json({
     total: bundles.length,
-    cron: getCronSnapshot(),
+    cron,
     bundles,
   });
 }
@@ -160,7 +163,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const bundle = createBundle({
+    const bundle = await createBundleAsync({
       title,
       fileName: effectiveFileName,
       fileSizeBytes: fileBuffer.length,
@@ -249,7 +252,7 @@ export async function POST(req: NextRequest) {
   const fileName = (body.fileName || '').trim() || 'berkas-mirror.bin';
   const title = (body.title || '').trim() || fileName;
 
-  const bundle = createBundle({
+  const bundle = await createBundleAsync({
     title: title.slice(0, 120),
     fileName: fileName.slice(0, 180),
     fileSizeBytes: Number(body.fileSizeBytes) || 0,

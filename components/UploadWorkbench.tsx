@@ -8,7 +8,9 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  ClipboardPaste,
   Copy,
+  Download,
   FileUp,
   Globe,
   Link2,
@@ -17,6 +19,7 @@ import {
   Plus,
   RefreshCw,
   Shield,
+  ShieldCheck,
   SlidersHorizontal,
   Trash2,
   Upload,
@@ -43,6 +46,7 @@ import {
   R2_TRANSIT_MAX_BYTES,
   type AdaptiveDeviceHints,
 } from '@/lib/upload-router';
+import { parseAndValidateVzEcosystemUrl } from '@/lib/vz-desk-url-ingest';
 import {
   analyzeVzMirrorExtensionCompatibility,
   inspectVzUploadBuffer,
@@ -75,12 +79,12 @@ const QUICK_GRID_BASE_COUNT = 12;
 const MAX_PARALLEL_SELECT = 20;
 
 export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShareBundle[] }) {
-  const { t } = useApp();
+  const { t, setLegalModal } = useApp();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const activeTransitUploadIdRef = useRef<string | null>(null);
 
-  const [mode, setMode] = useState<'file' | 'links'>('file');
+  const [mode, setMode] = useState<'file' | 'links' | 'vzlink'>('file');
   const [bundles, setBundles] = useState<PublicShareBundle[]>(initialBundles);
 
   // File upload mode state
@@ -97,6 +101,25 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
   const [wrapVzZipManualOverride, setWrapVzZipManualOverride] = useState<boolean | null>(null);
   const vzInspectSeqRef = useRef(0);
   const handleFilePickedRef = useRef<(file: File | null) => void>(() => {});
+
+  // VZ Desk share link ingestion state
+  const [vzLinkUrl, setVzLinkUrl] = useState('');
+  const [vzLinkInspecting, setVzLinkInspecting] = useState(false);
+  const [vzLinkInspection, setVzLinkInspection] = useState<VzPackageInspectionResult | null>(null);
+  const [vzLinkMeta, setVzLinkMeta] = useState<{
+    canonicalSourceUrl: string;
+    sourceLabel: string;
+    fileName: string;
+    fileSizeBytes: number;
+    wrappedFileName: string;
+    wrappedSizeBytes: number;
+  } | null>(null);
+  const [vzLinkInspectError, setVzLinkInspectError] = useState<string | null>(null);
+  const [vzLinkIncludeSource, setVzLinkIncludeSource] = useState(true);
+  const [vzLinkDownloading, setVzLinkDownloading] = useState(false);
+  const vzLinkSeqRef = useRef(0);
+  const vzLinkDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const inspectVzLinkRef = useRef<(rawUrl: string) => void>(() => {});
 
   // Manual links mode state
   const [manualRows, setManualRows] = useState<ManualMirrorRow[]>([
@@ -161,27 +184,39 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
     [storageAvailableBytes]
   );
 
-  const executionPlan = useMemo(
-    () =>
-      planUploadExecution({
-        fileSizeBytes: selectedFile?.size ?? 0,
-        selectedHostIds,
-        deviceHints,
-      }),
-    [selectedFile, selectedHostIds, deviceHints]
-  );
-
   const vzMirrorCompat = useMemo(
     () => analyzeVzMirrorExtensionCompatibility(selectedHostIds),
     [selectedHostIds]
   );
 
-  const wrapVzAsZip = useMemo(() => {
-    if (!vzInspection?.isVzFile || vzInspection.isWrappedZip) return false;
-    return wrapVzZipManualOverride ?? vzMirrorCompat.recommendZipWrap;
-  }, [vzInspection, wrapVzZipManualOverride, vzMirrorCompat.recommendZipWrap]);
+  const activeVzInspection = mode === 'vzlink' ? vzLinkInspection : vzInspection;
 
-  const vzUploadBlocked = Boolean(vzInspection?.isVzFile && !vzInspection.allowedToUpload);
+  const wrapVzAsZip = useMemo(() => {
+    if (!activeVzInspection?.isVzFile || activeVzInspection.isWrappedZip) return false;
+    return wrapVzZipManualOverride ?? vzMirrorCompat.recommendZipWrap;
+  }, [activeVzInspection, wrapVzZipManualOverride, vzMirrorCompat.recommendZipWrap]);
+
+  const activeSubjectSizeBytes = useMemo(() => {
+    if (mode === 'vzlink') {
+      if (!vzLinkMeta) return 0;
+      return wrapVzAsZip ? vzLinkMeta.wrappedSizeBytes : vzLinkMeta.fileSizeBytes;
+    }
+    return selectedFile?.size ?? 0;
+  }, [mode, vzLinkMeta, wrapVzAsZip, selectedFile]);
+
+  const executionPlan = useMemo(
+    () =>
+      planUploadExecution({
+        fileSizeBytes: activeSubjectSizeBytes,
+        selectedHostIds,
+        deviceHints,
+      }),
+    [activeSubjectSizeBytes, selectedHostIds, deviceHints]
+  );
+
+  const vzUploadBlocked = Boolean(
+    activeVzInspection?.isVzFile && !activeVzInspection.allowedToUpload
+  );
 
   // Quick grid always displays top 12 popular direct connectors + any extra selected hosts from modal
   const quickGridHosts = useMemo(() => {
@@ -309,8 +344,195 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
     })();
   };
 
+  const inspectVzLink = async (rawUrl: string) => {
+    const trimmed = rawUrl.trim();
+    if (vzLinkDebounceRef.current) {
+      clearTimeout(vzLinkDebounceRef.current);
+      vzLinkDebounceRef.current = null;
+    }
+
+    if (!trimmed) {
+      vzLinkSeqRef.current += 1;
+      setVzLinkInspecting(false);
+      setVzLinkInspection(null);
+      setVzLinkMeta(null);
+      setVzLinkInspectError(null);
+      return;
+    }
+
+    // Immediate client-side domain allowlist check before hitting server
+    const quickCheck = parseAndValidateVzEcosystemUrl(trimmed);
+    if (!quickCheck.valid) {
+      vzLinkSeqRef.current += 1;
+      setVzLinkInspecting(false);
+      setVzLinkInspection(null);
+      setVzLinkMeta(null);
+      setVzLinkInspectError(
+        quickCheck.reason ||
+          t(
+            'Hanya tautan HTTPS dari ekosistem VZ Desk / VZ Library (*.vz.gay) yang diizinkan.',
+            'Only HTTPS URLs from the VZ Desk / VZ Library (*.vz.gay) ecosystem are permitted.'
+          )
+      );
+      return;
+    }
+
+    const seq = ++vzLinkSeqRef.current;
+    setVzLinkInspecting(true);
+    setVzLinkInspectError(null);
+    setVzLinkMeta(null);
+
+    try {
+      const res = await fetch('/api/v1/vz-package/from-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: trimmed, action: 'inspect' }),
+      });
+      if (seq !== vzLinkSeqRef.current) return;
+
+      const data = (await res.json()) as {
+        inspection?: VzPackageInspectionResult;
+        canonicalSourceUrl?: string;
+        sourceLabel?: string;
+        fileName?: string;
+        fileSizeBytes?: number;
+        wrappedFileName?: string;
+        wrappedSizeBytes?: number;
+        error?: string;
+      };
+
+      if (!res.ok) {
+        setVzLinkInspection(data.inspection ?? null);
+        setVzLinkMeta(null);
+        setVzLinkInspectError(
+          data.error ||
+            t(
+              'Tautan VZ Desk tidak lolos pemeriksaan izin atau tidak ditemukan.',
+              'VZ Desk link failed permission checks or could not be found.'
+            )
+        );
+        return;
+      }
+
+      setVzLinkInspection(data.inspection ?? null);
+      if (data.fileName && typeof data.fileSizeBytes === 'number') {
+        setVzLinkMeta({
+          canonicalSourceUrl: data.canonicalSourceUrl || trimmed,
+          sourceLabel: data.sourceLabel || 'VZ Desk',
+          fileName: data.fileName,
+          fileSizeBytes: data.fileSizeBytes,
+          wrappedFileName: data.wrappedFileName || `${data.fileName}.zip`,
+          wrappedSizeBytes: data.wrappedSizeBytes ?? data.fileSizeBytes,
+        });
+      }
+      if (data.inspection?.title) {
+        setTitle((prev) => (prev.trim() ? prev : data.inspection?.title || prev));
+      }
+      setWrapVzZipManualOverride(null);
+    } catch {
+      if (seq === vzLinkSeqRef.current) {
+        setVzLinkInspection(null);
+        setVzLinkMeta(null);
+        setVzLinkInspectError(
+          t(
+            'Gagal menghubungi server untuk memeriksa tautan VZ Desk.',
+            'Failed to reach server while inspecting VZ Desk link.'
+          )
+        );
+      }
+    } finally {
+      if (seq === vzLinkSeqRef.current) {
+        setVzLinkInspecting(false);
+      }
+    }
+  };
+
+  const handleVzLinkInputChange = (val: string) => {
+    setVzLinkUrl(val);
+    setErrorMsg(null);
+    setVzLinkInspectError(null);
+    if (vzLinkDebounceRef.current) {
+      clearTimeout(vzLinkDebounceRef.current);
+      vzLinkDebounceRef.current = null;
+    }
+    const trimmed = val.trim();
+    if (!trimmed) {
+      vzLinkSeqRef.current += 1;
+      setVzLinkInspection(null);
+      setVzLinkMeta(null);
+      setVzLinkInspecting(false);
+      return;
+    }
+    if (/^https?:\/\/[^/\s]+\.[^/\s]+/i.test(trimmed)) {
+      vzLinkDebounceRef.current = setTimeout(() => {
+        void inspectVzLink(trimmed);
+      }, 450);
+    }
+  };
+
+  const handlePasteVzLink = async () => {
+    try {
+      const clip = await navigator.clipboard.readText();
+      if (clip && clip.trim()) {
+        const clean = clip.trim();
+        setVzLinkUrl(clean);
+        setErrorMsg(null);
+        void inspectVzLink(clean);
+      }
+    } catch {
+      setErrorMsg(
+        t(
+          'Akses papan klip ditolak browser — tempel URL secara manual (Ctrl+V).',
+          'Clipboard access was denied — please paste the URL manually.'
+        )
+      );
+    }
+  };
+
+  const handleDownloadVzPackageFromUrl = async () => {
+    const trimmed = vzLinkUrl.trim();
+    if (!trimmed || vzLinkDownloading || vzUploadBlocked) return;
+    setVzLinkDownloading(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch('/api/v1/vz-package/from-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: trimmed,
+          action: 'download',
+          wrapVzZip: wrapVzAsZip,
+        }),
+      });
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+        setErrorMsg(
+          errJson.error || t('Gagal mengunduh paket .vz* dari tautan ini.', 'Failed to download .vz* package from this link.')
+        );
+        return;
+      }
+      const blob = await res.blob();
+      const targetName = wrapVzAsZip
+        ? vzLinkMeta?.wrappedFileName || 'dokumen-vz.vzdoc.zip'
+        : vzLinkMeta?.fileName || 'dokumen-vz.vzdoc';
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = targetName;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+    } catch {
+      setErrorMsg(t('Gangguan jaringan saat mengunduh paket .vz*.', 'Network error while downloading .vz* package.'));
+    } finally {
+      setVzLinkDownloading(false);
+    }
+  };
+
   useEffect(() => {
     handleFilePickedRef.current = handleFilePicked;
+    inspectVzLinkRef.current = (u: string) => void inspectVzLink(u);
   });
 
   useEffect(() => {
@@ -324,7 +546,7 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
     Promise.resolve().then(async () => {
       if (!active) return;
 
-      if (modeParam === 'links' || modeParam === 'file') {
+      if (modeParam === 'links' || modeParam === 'file' || modeParam === 'vzlink') {
         setMode(modeParam);
       }
 
@@ -401,8 +623,15 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
               const sharedText = payload.url || payload.text || '';
               const urlMatch = sharedText.match(/https?:\/\/[^\s]+/i);
               if (urlMatch) {
-                setMode('links');
-                setManualRows((prev) => [{ id: `r-${Date.now()}`, url: urlMatch[0] }, ...prev.slice(1)]);
+                const candidate = urlMatch[0];
+                if (parseAndValidateVzEcosystemUrl(candidate).valid) {
+                  setMode('vzlink');
+                  setVzLinkUrl(candidate);
+                  inspectVzLinkRef.current(candidate);
+                } else {
+                  setMode('links');
+                  setManualRows((prev) => [{ id: `r-${Date.now()}`, url: candidate }, ...prev.slice(1)]);
+                }
               } else {
                 setNotes(sharedText);
               }
@@ -874,6 +1103,132 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
         setUploadProgressPct(null);
         setUploadStageText(null);
       }
+    } else if (mode === 'vzlink') {
+      const trimmedUrl = vzLinkUrl.trim();
+      if (!trimmedUrl) {
+        setErrorMsg(
+          t(
+            'Tempelkan tautan berbagi VZ Desk / VZ Library (https://docs.vz.gay/s/...).',
+            'Paste a VZ Desk / VZ Library share URL (https://docs.vz.gay/s/...).'
+          )
+        );
+        return;
+      }
+
+      const domainCheck = parseAndValidateVzEcosystemUrl(trimmedUrl);
+      if (!domainCheck.valid) {
+        setErrorMsg(
+          domainCheck.reason ||
+            t(
+              'Tautan berada di luar daftar putih domain VZ Desk / VZ Library (*.vz.gay).',
+              'URL is outside the VZ Desk / VZ Library (*.vz.gay) domain allowlist.'
+            )
+        );
+        return;
+      }
+
+      if (vzLinkInspecting) {
+        setErrorMsg(
+          t(
+            'Tunggu sebentar hingga pemeriksaan 6-izin VZ Desk selesai.',
+            'Please wait until the VZ Desk 6-matrix check completes.'
+          )
+        );
+        return;
+      }
+
+      if (vzUploadBlocked) {
+        const firstReason = vzLinkInspection?.violations[0];
+        setErrorMsg(
+          firstReason
+            ? t(firstReason.messageId, firstReason.messageEn)
+            : t(
+                'Tautan VZ Desk diblokir oleh matriks perlindungan 6-izin.',
+                'This VZ Desk link is blocked by its 6-permission protection matrix.'
+              )
+        );
+        return;
+      }
+
+      if (selectedHostIds.length === 0) {
+        setErrorMsg(t('Pilih minimal satu mirror tujuan.', 'Select at least one target mirror.'));
+        return;
+      }
+
+      if (vzLinkMeta && executionPlan.exceedsLimit) {
+        setErrorMsg(
+          executionPlan.errorMessage ||
+            t('Ukuran paket .vz* melebihi batas mirror yang dipilih.', 'Package size exceeds selected mirror limits.')
+        );
+        return;
+      }
+
+      setSubmitting(true);
+      setUploadProgressPct(null);
+      setUploadStageText(
+        t(
+          'Mengambil paket .vz* dari VZ Desk & mengunggah paralel ke mirror...',
+          'Fetching .vz* package from VZ Desk & distributing to mirrors...'
+        )
+      );
+
+      try {
+        const res = await fetch('/api/v1/vz-package/from-url', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            url: trimmedUrl,
+            action: 'publish',
+            wrapVzZip: wrapVzAsZip,
+            includeSourceUrl: vzLinkIncludeSource,
+            hostIds: selectedHostIds,
+            title: title.trim() || undefined,
+            password: password.trim() || undefined,
+            expiresInDays: expiresInDays !== '0' ? Number(expiresInDays) : null,
+            notes: notes.trim() || undefined,
+            apiKeys: Object.keys(savedApiKeys).length > 0 ? savedApiKeys : undefined,
+          }),
+        });
+
+        const data = (await res.json()) as {
+          bundle?: PublicShareBundle;
+          outcomes?: UploadOutcome[];
+          inspection?: VzPackageInspectionResult;
+          error?: string;
+        };
+
+        if (data.outcomes) setUploadOutcomes(data.outcomes);
+        if (data.inspection) setVzLinkInspection(data.inspection);
+
+        if (!res.ok || !data.bundle) {
+          setErrorMsg(
+            data.error ||
+              t('Gagal mengambil atau mengunggah tautan VZ Desk ke mirror.', 'Failed to ingest or upload VZ Desk link.')
+          );
+          return;
+        }
+
+        setCreatedBundle(data.bundle);
+        setBundles((prev) => [data.bundle!, ...prev.filter((b) => b.slug !== data.bundle!.slug)]);
+        setVzLinkUrl('');
+        setVzLinkInspection(null);
+        setVzLinkMeta(null);
+        setVzLinkInspectError(null);
+        setWrapVzZipManualOverride(null);
+        setTitle('');
+        setPassword('');
+        setNotes('');
+      } catch {
+        setErrorMsg(
+          t(
+            'Terjadi gangguan jaringan saat memproses tautan VZ Desk.',
+            'Network error while processing VZ Desk link.'
+          )
+        );
+      } finally {
+        setSubmitting(false);
+        setUploadStageText(null);
+      }
     } else {
       const cleanedUrls = manualRows.map((r) => r.url.trim()).filter(Boolean);
 
@@ -1021,7 +1376,7 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
             <div
               role="tablist"
               aria-label={t('Mode pembuatan bundel', 'Bundle creation mode')}
-              className="grid w-full grid-cols-2 rounded-lg border border-slate-200 bg-slate-50 p-1 sm:inline-flex sm:w-auto dark:border-[#232732] dark:bg-[#0B0E14]"
+              className="grid w-full grid-cols-1 gap-1 rounded-lg border border-slate-200 bg-slate-50 p-1 sm:inline-flex sm:w-auto sm:flex-wrap dark:border-[#232732] dark:bg-[#0B0E14]"
             >
               <button
                 type="button"
@@ -1031,7 +1386,7 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
                   setMode('file');
                   setErrorMsg(null);
                 }}
-                className={`inline-flex items-center justify-center gap-2 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors sm:px-3.5 sm:text-sm ${
+                className={`inline-flex items-center justify-center gap-2 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors sm:px-3.5 sm:text-sm ${
                   mode === 'file'
                     ? 'bg-white text-slate-950 shadow-xs dark:bg-[#171B24] dark:text-white'
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
@@ -1048,7 +1403,7 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
                   setMode('links');
                   setErrorMsg(null);
                 }}
-                className={`inline-flex items-center justify-center gap-2 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors sm:px-3.5 sm:text-sm ${
+                className={`inline-flex items-center justify-center gap-2 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors sm:px-3.5 sm:text-sm ${
                   mode === 'links'
                     ? 'bg-white text-slate-950 shadow-xs dark:bg-[#171B24] dark:text-white'
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
@@ -1056,6 +1411,24 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
               >
                 <Link2 className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span>{t('Gabungkan Tautan Mirror', 'Bundle Mirror URLs')}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'vzlink'}
+                data-testid="tab-vzdesk-link"
+                onClick={() => {
+                  setMode('vzlink');
+                  setErrorMsg(null);
+                }}
+                className={`inline-flex items-center justify-center gap-2 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors sm:px-3.5 sm:text-sm ${
+                  mode === 'vzlink'
+                    ? 'bg-white text-slate-950 shadow-xs dark:bg-[#171B24] dark:text-white'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                }`}
+              >
+                <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{t('Tautan VZ Desk', 'VZ Desk Link')}</span>
               </button>
             </div>
 
@@ -1069,100 +1442,236 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
           </div>
 
           <form onSubmit={handleSubmit} className="mt-5 space-y-5">
-            {mode === 'file' ? (
+            {mode === 'file' || mode === 'vzlink' ? (
               <>
-                {/* Dropzone with live dynamic capacity */}
-                <div
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setDragActive(true);
-                  }}
-                  onDragLeave={() => setDragActive(false)}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    setDragActive(false);
-                    const file = e.dataTransfer.files?.[0] || null;
-                    handleFilePicked(file);
-                  }}
-                  className={`rounded-xl border border-dashed p-6 text-center transition-colors ${
-                    vzUploadBlocked
-                      ? 'border-red-400 bg-red-50/40 dark:border-red-700/70 dark:bg-red-950/20'
-                      : executionPlan.exceedsLimit
-                        ? 'border-amber-400 bg-amber-50/40 dark:border-amber-600/70 dark:bg-amber-950/20'
-                        : dragActive
-                          ? 'border-blue-500 bg-blue-50/50 dark:bg-blue-950/20'
-                          : 'border-slate-300 bg-slate-50/60 dark:border-[#2C3240] dark:bg-[#0B0E14]/60'
-                  }`}
-                >
-                  <input
-                    ref={fileInputRef}
-                    id="vz-file-input"
-                    type="file"
-                    hidden
-                    aria-hidden="true"
-                    tabIndex={-1}
-                    onChange={(e) => handleFilePicked(e.target.files?.[0] || null)}
-                  />
-                  <Upload className="mx-auto h-7 w-7 text-slate-400 dark:text-slate-500" aria-hidden="true" />
-                  {selectedFile ? (
-                    <div className="mt-3">
-                      <p className="font-mono text-sm font-semibold text-slate-900 dark:text-white">
-                        {selectedFile.name}
-                      </p>
-                      <p className="mt-1 font-mono text-xs text-slate-500 tabular-nums dark:text-slate-400">
-                        {formatBytes(selectedFile.size)} · {selectedFile.type || 'application/octet-stream'}
-                      </p>
-                      <p
-                        data-testid="dynamic-limit-caption"
-                        className="mt-1.5 text-xs text-slate-600 dark:text-slate-400"
-                      >
-                        {dynamicLimitText}
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => fileInputRef.current?.click()}
-                        className="mt-3 text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
-                      >
-                        {t('Ganti berkas', 'Change file')}
-                      </button>
+                {mode === 'file' ? (
+                  <>
+                    {/* Dropzone with live dynamic capacity */}
+                    <div
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        setDragActive(true);
+                      }}
+                      onDragLeave={() => setDragActive(false)}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        setDragActive(false);
+                        const file = e.dataTransfer.files?.[0] || null;
+                        handleFilePicked(file);
+                      }}
+                      className={`rounded-xl border border-dashed p-6 text-center transition-colors ${
+                        vzUploadBlocked
+                          ? 'border-red-400 bg-red-50/40 dark:border-red-700/70 dark:bg-red-950/20'
+                          : executionPlan.exceedsLimit
+                            ? 'border-amber-400 bg-amber-50/40 dark:border-amber-600/70 dark:bg-amber-950/20'
+                            : dragActive
+                              ? 'border-blue-500 bg-blue-50/50 dark:bg-blue-950/20'
+                              : 'border-slate-300 bg-slate-50/60 dark:border-[#2C3240] dark:bg-[#0B0E14]/60'
+                      }`}
+                    >
+                      <input
+                        ref={fileInputRef}
+                        id="vz-file-input"
+                        type="file"
+                        hidden
+                        aria-hidden="true"
+                        tabIndex={-1}
+                        onChange={(e) => handleFilePicked(e.target.files?.[0] || null)}
+                      />
+                      <Upload className="mx-auto h-7 w-7 text-slate-400 dark:text-slate-500" aria-hidden="true" />
+                      {selectedFile ? (
+                        <div className="mt-3">
+                          <p className="font-mono text-sm font-semibold text-slate-900 dark:text-white">
+                            {selectedFile.name}
+                          </p>
+                          <p className="mt-1 font-mono text-xs text-slate-500 tabular-nums dark:text-slate-400">
+                            {formatBytes(selectedFile.size)} · {selectedFile.type || 'application/octet-stream'}
+                          </p>
+                          <p
+                            data-testid="dynamic-limit-caption"
+                            className="mt-1.5 text-xs text-slate-600 dark:text-slate-400"
+                          >
+                            {dynamicLimitText}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => fileInputRef.current?.click()}
+                            className="mt-3 text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
+                          >
+                            {t('Ganti berkas', 'Change file')}
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="mt-3">
+                          <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                            {t(
+                              'Seret & lepas berkas ke sini, atau pilih dari perangkat',
+                              'Drag & drop a file here, or browse from your device'
+                            )}
+                          </p>
+                          <p
+                            data-testid="dynamic-limit-caption"
+                            className="mt-1 text-xs text-slate-600 dark:text-slate-400"
+                          >
+                            {dynamicLimitText}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => fileInputRef.current?.click()}
+                            className="mt-4 inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-100 dark:border-[#2C3240] dark:bg-[#171B24] dark:text-slate-100 dark:hover:bg-[#1F2532]"
+                          >
+                            <FileUp className="h-4 w-4" aria-hidden="true" />
+                            <span>{t('Pilih Berkas', 'Choose File')}</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
-                  ) : (
-                    <div className="mt-3">
-                      <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+
+                    {/* VZ Desk `.vz*` 6-Matrix Protection Guardrail & `.vz*.zip` Wrapper */}
+                    <VzPackageGuardBanner
+                      inspecting={vzInspecting}
+                      inspection={vzInspection}
+                      mirrorCompat={vzMirrorCompat}
+                      wrapAsZip={wrapVzAsZip}
+                      onToggleWrapAsZip={(next) => setWrapVzZipManualOverride(next)}
+                    />
+                  </>
+                ) : (
+                  /* VZ Desk Family Share Link Copy-Paste & Direct Server-Side Mirroring */
+                  <div className="space-y-4">
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:p-5 dark:border-[#232732] dark:bg-[#0B0E14]/70">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label
+                          htmlFor="vzdesk-share-url"
+                          className="text-xs font-semibold text-slate-800 dark:text-slate-200"
+                        >
+                          {t(
+                            'Tempel Tautan Berbagi Keluarga VZ Desk / VZ Library',
+                            'Paste VZ Desk / VZ Library Share URL'
+                          )}
+                        </label>
+                        <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          HTTPS · *.vz.gay allowlist
+                        </span>
+                      </div>
+
+                      <div className="mt-2.5 flex flex-col gap-2 sm:flex-row">
+                        <input
+                          id="vzdesk-share-url"
+                          data-testid="vzdesk-url-input"
+                          type="url"
+                          value={vzLinkUrl}
+                          onChange={(e) => handleVzLinkInputChange(e.target.value)}
+                          placeholder="https://docs.vz.gay/s/... atau https://view.vz.gay/p/..."
+                          className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-[#2C3240] dark:bg-[#101319] dark:text-slate-100"
+                        />
+                        <div className="flex shrink-0 items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handlePasteVzLink()}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-xs font-medium text-slate-700 whitespace-nowrap shrink-0 transition-colors hover:bg-slate-100 dark:border-[#2C3240] dark:bg-[#171B24] dark:text-slate-200 dark:hover:bg-[#1F2532]"
+                          >
+                            <ClipboardPaste className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{t('Tempel', 'Paste')}</span>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="vzdesk-inspect-button"
+                            disabled={vzLinkInspecting || !vzLinkUrl.trim()}
+                            onClick={() => void inspectVzLink(vzLinkUrl)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2.5 text-xs font-semibold text-blue-700 whitespace-nowrap shrink-0 transition-colors hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-blue-800/70 dark:bg-blue-950/50 dark:text-blue-300 dark:hover:bg-blue-950/80"
+                          >
+                            {vzLinkInspecting ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                            )}
+                            <span>{t('Periksa Izin', 'Check Policy')}</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <p className="mt-2.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
                         {t(
-                          'Seret & lepas berkas ke sini, atau pilih dari perangkat',
-                          'Drag & drop a file here, or browse from your device'
+                          'Mendukung domain resmi ekosistem VZ Desk & VZ Library (docs.vz.gay, sheets.vz.gay, slides.vz.gay, forms.vz.gay, cite.vz.gay, desk.vz.gay, view.vz.gay, library.vz.gay, books.vz.gay, dll.). Tautan eksternal di luar ekosistem *.vz.gay otomatis ditolak.',
+                          'Supports verified VZ Desk & VZ Library domains (docs.vz.gay, sheets.vz.gay, slides.vz.gay, forms.vz.gay, cite.vz.gay, desk.vz.gay, view.vz.gay, library.vz.gay, books.vz.gay, etc.). Arbitrary external URLs are rejected.'
                         )}
                       </p>
                       <p
                         data-testid="dynamic-limit-caption"
-                        className="mt-1 text-xs text-slate-600 dark:text-slate-400"
+                        className="mt-1 text-[11px] text-slate-600 dark:text-slate-400"
                       >
                         {dynamicLimitText}
                       </p>
-                      <button
-                        type="button"
-                        onClick={() => fileInputRef.current?.click()}
-                        className="mt-4 inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-100 dark:border-[#2C3240] dark:bg-[#171B24] dark:text-slate-100 dark:hover:bg-[#1F2532]"
-                      >
-                        <FileUp className="h-4 w-4" aria-hidden="true" />
-                        <span>{t('Pilih Berkas', 'Choose File')}</span>
-                      </button>
                     </div>
-                  )}
-                </div>
 
-                {/* VZ Desk `.vz*` 6-Matrix Protection Guardrail & `.vz*.zip` Wrapper */}
-                <VzPackageGuardBanner
-                  inspecting={vzInspecting}
-                  inspection={vzInspection}
-                  mirrorCompat={vzMirrorCompat}
-                  wrapAsZip={wrapVzAsZip}
-                  onToggleWrapAsZip={(next) => setWrapVzZipManualOverride(next)}
-                />
+                    {vzLinkInspectError && (
+                      <div
+                        role="alert"
+                        data-testid="vzdesk-link-error"
+                        className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300"
+                      >
+                        <XCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                        <span>{vzLinkInspectError}</span>
+                      </div>
+                    )}
 
-                {/* Inline recovery banner if picked file exceeds smallest checked mirror */}
-                {executionPlan.exceedsLimit && selectedFile && (
+                    <VzPackageGuardBanner
+                      inspecting={vzLinkInspecting}
+                      inspection={vzLinkInspection}
+                      mirrorCompat={vzMirrorCompat}
+                      wrapAsZip={wrapVzAsZip}
+                      onToggleWrapAsZip={(next) => setWrapVzZipManualOverride(next)}
+                    />
+
+                    {vzLinkInspection?.allowedToUpload && vzLinkMeta && (
+                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-4 py-3 text-xs dark:border-[#232732] dark:bg-[#101319]">
+                        <label className="flex cursor-pointer items-center gap-2 text-slate-700 dark:text-slate-300">
+                          <input
+                            type="checkbox"
+                            checked={vzLinkIncludeSource}
+                            onChange={(e) => setVzLinkIncludeSource(e.target.checked)}
+                            className="h-3.5 w-3.5 rounded border-slate-300 accent-blue-600"
+                          />
+                          <span>
+                            {t(
+                              'Sertakan tautan asli VZ Desk di dalam bundel mirror',
+                              'Include original VZ Desk link inside the mirror bundle'
+                            )}
+                          </span>
+                        </label>
+
+                        <div className="flex items-center gap-3">
+                          <span className="font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                            {wrapVzAsZip ? vzLinkMeta.wrappedFileName : vzLinkMeta.fileName} ·{' '}
+                            {formatBytes(wrapVzAsZip ? vzLinkMeta.wrappedSizeBytes : vzLinkMeta.fileSizeBytes)}
+                          </span>
+                          <button
+                            type="button"
+                            data-testid="vzdesk-download-package-btn"
+                            disabled={vzLinkDownloading}
+                            onClick={() => void handleDownloadVzPackageFromUrl()}
+                            className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-800 whitespace-nowrap shrink-0 transition-colors hover:bg-slate-100 disabled:opacity-50 dark:border-[#2C3240] dark:bg-[#171B24] dark:text-slate-200 dark:hover:bg-[#1F2532]"
+                          >
+                            {vzLinkDownloading ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                            )}
+                            <span>
+                              {wrapVzAsZip
+                                ? t('Unduh .vz*.zip', 'Download .vz*.zip')
+                                : t('Unduh .vz*', 'Download .vz*')}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Inline recovery banner if picked file or VZ package exceeds smallest checked mirror */}
+                {executionPlan.exceedsLimit && activeSubjectSizeBytes > 0 && (
                   <div
                     role="status"
                     className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/30 dark:text-amber-200"
@@ -1172,8 +1681,8 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
                       <div>
                         <div className="font-semibold">
                           {t(
-                            `Berkas (${formatBytes(selectedFile.size)}) melebihi batas ${executionPlan.limit.maxLabel}`,
-                            `File (${formatBytes(selectedFile.size)}) exceeds the ${executionPlan.limit.maxLabel} limit`
+                            `Berkas (${formatBytes(activeSubjectSizeBytes)}) melebihi batas ${executionPlan.limit.maxLabel}`,
+                            `File (${formatBytes(activeSubjectSizeBytes)}) exceeds the ${executionPlan.limit.maxLabel} limit`
                           )}
                         </div>
                         <div className="mt-0.5 text-amber-800/90 dark:text-amber-300/90">
@@ -1482,12 +1991,35 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                {t(
-                  'Tautan pendek shares.vz.gay/s/... mendukung alias 301 share.vz.gay/s/...',
-                  'Short shares.vz.gay/s/... links automatically support the 301 alias share.vz.gay/s/...'
-                )}
-              </p>
+              <div className="space-y-1 text-xs text-slate-500 dark:text-slate-400">
+                <p>
+                  {t(
+                    'Tautan pendek shares.vz.gay/s/... mendukung alias 301 share.vz.gay/s/...',
+                    'Short shares.vz.gay/s/... links automatically support the 301 alias share.vz.gay/s/...'
+                  )}
+                </p>
+                <p>
+                  {t(
+                    'Berkas tunduk pada kebijakan host mirror terpilih & vz.gay:',
+                    'Files follow each selected mirror host & vz.gay policy:'
+                  )}{' '}
+                  <button
+                    type="button"
+                    onClick={() => setLegalModal('terms')}
+                    className="font-medium text-blue-600 hover:underline dark:text-blue-400"
+                  >
+                    {t('Ketentuan', 'Terms')}
+                  </button>{' '}
+                  ·{' '}
+                  <button
+                    type="button"
+                    onClick={() => setLegalModal('privacy')}
+                    className="font-medium text-blue-600 hover:underline dark:text-blue-400"
+                  >
+                    {t('Privasi', 'Privacy')}
+                  </button>
+                </p>
+              </div>
               <div className="flex items-center gap-2">
                 {submitting && mode === 'file' && (
                   <button
@@ -1507,7 +2039,13 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
                     (mode === 'file' &&
                       (vzInspecting ||
                         vzUploadBlocked ||
-                        (Boolean(selectedFile) && executionPlan.exceedsLimit)))
+                        (Boolean(selectedFile) && executionPlan.exceedsLimit))) ||
+                    (mode === 'vzlink' &&
+                      (vzLinkInspecting ||
+                        vzUploadBlocked ||
+                        Boolean(vzLinkInspectError) ||
+                        !vzLinkUrl.trim() ||
+                        (Boolean(vzLinkMeta) && executionPlan.exceedsLimit)))
                   }
                   className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white whitespace-nowrap transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-blue-600 dark:hover:bg-blue-500"
                 >
@@ -1519,7 +2057,9 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
                           ? uploadProgressPct !== null
                             ? t(`Mengunggah ${uploadProgressPct}%...`, `Uploading ${uploadProgressPct}%...`)
                             : t('Menyebarkan ke Mirror...', 'Distributing to Mirrors...')
-                          : t('Memverifikasi & Membuat Bundel...', 'Verifying & Creating Bundle...')}
+                          : mode === 'vzlink'
+                            ? t('Mengambil & Mengunggah ke Mirror...', 'Fetching & Uploading to Mirrors...')
+                            : t('Memverifikasi & Membuat Bundel...', 'Verifying & Creating Bundle...')}
                       </span>
                     </>
                   ) : (
@@ -1528,7 +2068,9 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
                       <span>
                         {mode === 'file'
                           ? t('Unggah & Buat Bundel Mirror', 'Upload & Create Mirror Bundle')
-                          : t('Buat Bundel Mirror', 'Create Mirror Bundle')}
+                          : mode === 'vzlink'
+                            ? t('Ambil & Unggah ke Mirror', 'Fetch & Upload to Mirrors')
+                            : t('Buat Bundel Mirror', 'Create Mirror Bundle')}
                       </span>
                     </>
                   )}

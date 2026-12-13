@@ -36,6 +36,7 @@ export function SiteHeader() {
     signInWorkspace,
     accountModalOpen,
     setAccountModalOpen,
+    setLegalModal,
     t,
   } = useApp();
 
@@ -377,6 +378,32 @@ export function SiteHeader() {
                     </button>
                   </form>
                 )}
+
+                <p className="border-t border-slate-200 pt-3 text-[11px] leading-relaxed text-slate-500 dark:border-[#232732] dark:text-slate-400">
+                  {t('Dengan melanjutkan, Anda menyetujui', 'By continuing, you agree to the')}{' '}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAccountModalOpen(false);
+                      setLegalModal('terms');
+                    }}
+                    className="font-medium text-blue-600 hover:underline dark:text-blue-400"
+                  >
+                    {t('Ketentuan Host Mirror & vz.gay', 'Mirror & vz.gay Terms')}
+                  </button>{' '}
+                  {t('dan', 'and')}{' '}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAccountModalOpen(false);
+                      setLegalModal('privacy');
+                    }}
+                    className="font-medium text-blue-600 hover:underline dark:text-blue-400"
+                  >
+                    {t('Kebijakan Privasi', 'Privacy Policy')}
+                  </button>
+                  .
+                </p>
               </div>
             )}
           </div>

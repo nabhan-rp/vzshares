@@ -5,6 +5,8 @@ import {
   classifyHttpStatus,
   computeBundleHealth,
   formatBytes,
+  formatDateTimeWib,
+  formatInteger,
   formatMirrorExports,
   rankMirrorsForFailover,
   selectPrimaryFailoverMirror,
@@ -797,3 +799,171 @@ test('AI crawler manifests describe VZ Shares accurately without leaking interna
     assert.equal(full.includes(internalTerm), false, `Full llms leaked ${internalTerm}`);
   }
 });
+
+test('VZ Desk URL allowlist enforces *.vz.gay ecosystem hosts and parses Desk & Library URLs accurately', async () => {
+  const { parseAndValidateVzEcosystemUrl } = await import('./vz-desk-url-ingest');
+
+  // Allowed VZ Desk & VZ Library HTTPS share links
+  const docsRes = parseAndValidateVzEcosystemUrl('https://docs.vz.gay/s/panduan-tim-2026');
+  assert.equal(docsRes.valid, true);
+  assert.equal(docsRes.hostname, 'docs.vz.gay');
+  assert.equal(docsRes.hostSpec?.extension, '.vzdoc');
+  assert.equal(docsRes.shareKind, 'unlisted');
+  assert.equal(docsRes.candidateApiUrls[0], 'https://docs.vz.gay/api/public/unlisted/panduan-tim-2026');
+
+  const ugcRes = parseAndValidateVzEcosystemUrl('https://view.vz.gay/p/riset-ekonomi');
+  assert.equal(ugcRes.valid, true);
+  assert.equal(ugcRes.shareKind, 'ugc');
+  assert.equal(ugcRes.candidateApiUrls[0], 'https://view.vz.gay/api/public/ugc/riset-ekonomi');
+
+  const sheetsQuery = parseAndValidateVzEcosystemUrl('https://sheets.vz.gay/?doc=sheet_abc_123');
+  assert.equal(sheetsQuery.valid, true);
+  assert.equal(sheetsQuery.hostSpec?.extension, '.vzsheet');
+  assert.equal(sheetsQuery.candidateApiUrls[0], 'https://sheets.vz.gay/api/compat/policy?docId=sheet_abc_123');
+
+  const libRes = parseAndValidateVzEcosystemUrl('https://library.vz.gay/book/kitab-open-source');
+  assert.equal(libRes.valid, true);
+  assert.equal(libRes.hostSpec?.group, 'library');
+
+  // Blocked external domains, insecure protocols, and private IPs
+  const blockedUrls = [
+    'https://evil.example/payload.zip',
+    'https://drive.google.com/file/d/12345/view',
+    'https://github.com/nabhan-rp/vzdesk',
+    'https://files.vz.gay/raw/anything.zip',
+    'http://docs.vz.gay/s/insecure-http',
+    'https://docs.vz.gay:8443/s/custom-port',
+    'http://127.0.0.1:3000/s/local',
+    'https://user:pass@docs.vz.gay/s/creds',
+  ];
+
+  for (const url of blockedUrls) {
+    const check = parseAndValidateVzEcosystemUrl(url);
+    assert.equal(check.valid, false, `Expected ${url} to be rejected by VZ Desk domain allowlist`);
+  }
+});
+
+test('VZ Desk URL ingestion builds verified .vz* package and blocks non-compliant 6-matrix, cross-domain redirects, and executables', async () => {
+  const { ingestVzDeskLinkToPackage } = await import('./vz-desk-url-ingest');
+  const { wrapVzFileAsZip, inspectVzUploadBuffer } = await import('./vz-package-guard');
+
+  // 1. Compliant VZ Docs share link -> produces valid Open Package v2 .vzdoc + .vzdoc.zip
+  const compliantFetch = (async () =>
+    new Response(
+      JSON.stringify({
+        document: {
+          id: 'doc-991',
+          type: 'docs',
+          title: 'Panduan Rilis Terbuka',
+          ownerName: 'Tim Produk VZ',
+          sharing: {
+            visibility: 'unlisted',
+            unlistedRole: 'commenter',
+            permissions: {
+              allowDownload: true,
+              allowCopy: true,
+              allowShortcut: true,
+            },
+          },
+          payload: { docContent: '# Halo Dunia\nIsi dokumen publik.' },
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    )) as unknown as typeof fetch;
+
+  const okIngest = await ingestVzDeskLinkToPackage({
+    rawUrl: 'https://docs.vz.gay/s/rilis-terbuka',
+    fetchImpl: compliantFetch,
+  });
+  assert.equal(okIngest.ok, true);
+  assert.equal(okIngest.statusCode, 200);
+  assert.equal(okIngest.extension, '.vzdoc');
+  assert.ok(okIngest.packageBytes && okIngest.packageBytes.byteLength > 100);
+  assert.equal(okIngest.inspection?.allowedToUpload, true);
+  assert.equal(okIngest.inspection?.checksumVerified, true);
+  assert.equal(okIngest.inspection?.matrix.comments, true);
+
+  const wrapped = wrapVzFileAsZip(okIngest.packageBytes!, okIngest.fileName);
+  assert.equal(wrapped.fileName, 'panduan-rilis-terbuka.vzdoc.zip');
+  const wrappedInspect = await inspectVzUploadBuffer(wrapped.bytes, wrapped.fileName);
+  assert.equal(wrappedInspect.allowedToUpload, true);
+  assert.equal(wrappedInspect.isWrappedZip, true);
+
+  // 2. External non-vz.gay URL never even hits fetch -> 403
+  let fetchCalledForExternal = false;
+  const externalRes = await ingestVzDeskLinkToPackage({
+    rawUrl: 'https://example.org/malware.exe',
+    fetchImpl: (async () => {
+      fetchCalledForExternal = true;
+      return new Response('nope', { status: 200 });
+    }) as unknown as typeof fetch,
+  });
+  assert.equal(externalRes.ok, false);
+  assert.equal(externalRes.statusCode, 403);
+  assert.equal(fetchCalledForExternal, false);
+
+  // 3. Cross-domain redirect to non-vz.gay host -> blocked at hop check (403)
+  const redirectBypass = await ingestVzDeskLinkToPackage({
+    rawUrl: 'https://docs.vz.gay/s/redirect-trap',
+    fetchImpl: (async () =>
+      new Response(null, {
+        status: 302,
+        headers: { Location: 'https://evil.example/steal-r2.zip' },
+      })) as unknown as typeof fetch,
+  });
+  assert.equal(redirectBypass.ok, false);
+  assert.equal(redirectBypass.statusCode, 403);
+
+  // 4. Restricted 6-matrix (No Download + No Copy + No Shortcuts) or Taken Down -> 403
+  const restrictedRes = await ingestVzDeskLinkToPackage({
+    rawUrl: 'https://sheets.vz.gay/s/laporan-internal',
+    fetchImpl: (async () =>
+      new Response(
+        JSON.stringify({
+          id: 'sheet-private-1',
+          title: 'Neraca Terbatas',
+          sharing: {
+            visibility: 'unlisted',
+            permissions: { allowDownload: false, allowCopy: false, allowShortcut: false },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as unknown as typeof fetch,
+  });
+  assert.equal(restrictedRes.ok, false);
+  assert.equal(restrictedRes.statusCode, 403);
+  assert.equal(restrictedRes.inspection?.allowedToUpload, false);
+  assert.ok(restrictedRes.inspection?.violations.some((v) => v.code === 'matrix_no_download'));
+  assert.ok(restrictedRes.inspection?.violations.some((v) => v.code === 'matrix_no_copy'));
+  assert.ok(restrictedRes.inspection?.violations.some((v) => v.code === 'matrix_no_shortcuts'));
+
+  // 5. MZ executable bytes disguised from direct package endpoint -> rejected 403
+  const exeBytes = new Uint8Array([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00]);
+  const exeRes = await ingestVzDeskLinkToPackage({
+    rawUrl: 'https://library.vz.gay/files/fake.vzbook',
+    fetchImpl: (async () =>
+      new Response(exeBytes, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'Content-Disposition': 'attachment; filename="fake.vzbook"',
+        },
+      })) as unknown as typeof fetch,
+  });
+  assert.equal(exeRes.ok, false);
+  assert.equal(exeRes.statusCode, 403);
+});
+
+test('Deterministic WIB date/time and integer formatters match across locales/timezones', () => {
+  // 2026-12-13T20:52:00Z -> UTC+7 = 2026-12-14 03:52 WIB
+  assert.equal(formatDateTimeWib('2026-12-13T20:52:00.000Z', 'id', true), '14 Des 2026, 03.52 WIB');
+  assert.equal(formatDateTimeWib('2026-12-13T20:52:00.000Z', 'en', true), '14 Dec 2026, 03:52 WIB');
+  assert.equal(formatDateTimeWib('2026-12-13T20:52:00.000Z', 'id', false), '14 Des 2026');
+  assert.equal(formatDateTimeWib(null, 'id'), 'Belum diperiksa');
+  assert.equal(formatDateTimeWib(null, 'en'), 'Not checked yet');
+
+  assert.equal(formatInteger(1294, 'id'), '1.294');
+  assert.equal(formatInteger(1294, 'en'), '1,294');
+  assert.equal(formatInteger(418, 'id'), '418');
+});
+

@@ -1,7 +1,7 @@
 import type { Metadata } from 'next';
 import { BundlesDashboard } from '@/components/BundlesDashboard';
 import { CANONICAL_ORIGIN } from '@/lib/seo-schema';
-import { getCronSnapshot, listBundles } from '@/lib/shares-store';
+import { getCronSnapshotAsync, listBundlesAsync } from '@/lib/shares-store';
 
 export const dynamic = 'force-dynamic';
 
@@ -30,8 +30,10 @@ export const metadata: Metadata = {
   },
 };
 
-export default function BundlesPage() {
-  const initialBundles = listBundles();
-  const initialCron = getCronSnapshot();
+export default async function BundlesPage() {
+  const [initialBundles, initialCron] = await Promise.all([
+    listBundlesAsync(),
+    getCronSnapshotAsync(),
+  ]);
   return <BundlesDashboard initialBundles={initialBundles} initialCron={initialCron} />;
 }

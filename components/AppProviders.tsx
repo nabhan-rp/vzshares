@@ -2,6 +2,7 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import type { VzSessionUser } from '@/lib/vz-accounts';
+import { LegalPolicyModal, type LegalModalTab } from './LegalPolicyModal';
 import { OfflineIndicator } from './OfflineIndicator';
 import { PwaRegistry } from './PwaRegistry';
 
@@ -21,6 +22,8 @@ interface AppContextValue {
   signInWorkspace: (name?: string, email?: string) => Promise<boolean>;
   accountModalOpen: boolean;
   setAccountModalOpen: (open: boolean) => void;
+  legalModal: LegalModalTab | null;
+  setLegalModal: (tab: LegalModalTab | null) => void;
   t: (idText: string, enText: string) => string;
 }
 
@@ -41,6 +44,7 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
   const [authLoading, setAuthLoading] = useState(true);
   const [previewWorkspaceAvailable, setPreviewWorkspaceAvailable] = useState(false);
   const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [legalModal, setLegalModal] = useState<LegalModalTab | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -174,12 +178,19 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
         signInWorkspace,
         accountModalOpen,
         setAccountModalOpen,
+        legalModal,
+        setLegalModal,
         t,
       }}
     >
       <PwaRegistry />
       <OfflineIndicator />
       {children}
+      <LegalPolicyModal
+        openTab={legalModal}
+        onChangeTab={setLegalModal}
+        onClose={() => setLegalModal(null)}
+      />
     </AppContext.Provider>
   );
 }

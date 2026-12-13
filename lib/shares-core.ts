@@ -273,6 +273,38 @@ export function formatBytes(bytes: number): string {
   return `${val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
 }
 
+const MONTHS_ID = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+const MONTHS_EN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+export function formatDateTimeWib(
+  iso: string | null | undefined,
+  locale: 'id' | 'en',
+  includeTime = true
+): string {
+  if (!iso) return locale === 'id' ? 'Belum diperiksa' : 'Not checked yet';
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return String(iso);
+  // Shift to fixed WIB (UTC+7) using pure UTC getters so SSR and browser render identical text.
+  const wib = new Date(parsed.getTime() + 7 * 3_600_000);
+  const months = locale === 'id' ? MONTHS_ID : MONTHS_EN;
+  const day = wib.getUTCDate();
+  const month = months[wib.getUTCMonth()];
+  const year = wib.getUTCFullYear();
+  if (!includeTime) {
+    return `${day} ${month} ${year}`;
+  }
+  const hh = String(wib.getUTCHours()).padStart(2, '0');
+  const mm = String(wib.getUTCMinutes()).padStart(2, '0');
+  const sep = locale === 'id' ? '.' : ':';
+  return `${day} ${month} ${year}, ${hh}${sep}${mm} WIB`;
+}
+
+export function formatInteger(value: number, locale: 'id' | 'en'): string {
+  const safe = Number.isFinite(value) ? Math.trunc(value) : 0;
+  const sep = locale === 'id' ? '.' : ',';
+  return String(safe).replace(/\B(?=(\d{3})+(?!\d))/g, sep);
+}
+
 export function generateBundleSlug(seedText?: string): string {
   const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
   const cleanPrefix = (seedText || '')

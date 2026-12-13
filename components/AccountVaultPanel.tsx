@@ -10,6 +10,7 @@ import {
   Shield,
   Trash2,
 } from 'lucide-react';
+import { formatDateTimeWib } from '@/lib/shares-core';
 import { useApp } from './AppProviders';
 
 interface TokenItem {
@@ -30,7 +31,7 @@ interface HostCredItem {
 }
 
 export function AccountVaultPanel() {
-  const { t, user, setAccountModalOpen } = useApp();
+  const { t, locale, user, setAccountModalOpen, setLegalModal } = useApp();
 
   const [tokens, setTokens] = useState<TokenItem[]>([]);
   const [hostCreds, setHostCreds] = useState<HostCredItem[]>([]);
@@ -150,9 +151,16 @@ export function AccountVaultPanel() {
             </h2>
             <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
               {t(
-                'Token disimpan dalam bentuk hash kriptografis. Nilai lengkap hanya ditampilkan sekali saat dibuat.',
-                'Tokens are stored strictly as cryptographic hashes. The full value is shown once upon creation.'
-              )}
+                'Token disimpan dalam bentuk hash kriptografis SHA-256. Nilai lengkap hanya ditampilkan sekali saat dibuat.',
+                'Tokens are stored strictly as SHA-256 cryptographic hashes. The full value is shown once upon creation.'
+              )}{' '}
+              <button
+                type="button"
+                onClick={() => setLegalModal('privacy')}
+                className="font-medium text-blue-600 hover:underline dark:text-blue-400"
+              >
+                {t('Privasi & Enkripsi API vz.gay', 'vz.gay API Encryption & Privacy')}
+              </button>
             </p>
           </div>
         </div>
@@ -236,7 +244,7 @@ export function AccountVaultPanel() {
                       {tok.tokenPrefix}•••• · sha256:{tok.tokenHashPreview}
                     </td>
                     <td className="px-3.5 py-3 font-mono text-slate-500 tabular-nums dark:text-slate-400">
-                      {new Date(tok.createdAt).toLocaleDateString()}
+                      {formatDateTimeWib(tok.createdAt, locale, false)}
                     </td>
                     <td className="px-3.5 py-3 text-right">
                       <button

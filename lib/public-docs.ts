@@ -258,6 +258,83 @@ print(bundle['health'])`,
           },
         ],
       },
+      {
+        id: 'vzdesk-url-ingest',
+        titleId: 'POST /api/v1/vz-package/from-url — Cerminkan Tautan VZ Desk',
+        titleEn: 'POST /api/v1/vz-package/from-url — Mirror VZ Desk Link',
+        method: 'POST',
+        endpoint: '/api/v1/vz-package/from-url',
+        bodyId:
+          'Memeriksa matriks perlindungan 6-izin tautan VZ Desk atau VZ Library (domain *.vz.gay saja), mengemasnya menjadi arsip .vz* atau .vz*.zip di server, dan mendukung mode inspect, download, atau publish ke mirror publik yang dipilih.',
+        bodyEn:
+          'Verifies the 6-matrix protection rules of an allowlisted VZ Desk or VZ Library (*.vz.gay) share URL, packages it as .vz* or .vz*.zip, and supports inspect, download, or publish across selected public mirrors.',
+        examples: [
+          {
+            lang: 'curl',
+            label: 'cURL',
+            code: `curl -X POST https://shares.vz.gay/api/v1/vz-package/from-url \\
+  -H "Authorization: Bearer vzs_YOUR_API_TOKEN" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "url": "https://docs.vz.gay/s/panduan-publik-2026",
+    "action": "publish",
+    "wrapVzZip": true,
+    "includeSourceUrl": true,
+    "hostIds": ["vzfiles", "catbox", "gofile"]
+  }'`,
+          },
+          {
+            lang: 'javascript',
+            label: 'JavaScript',
+            code: `const res = await fetch('https://shares.vz.gay/api/v1/vz-package/from-url', {
+  method: 'POST',
+  headers: {
+    Authorization: 'Bearer vzs_YOUR_API_TOKEN',
+    'Content-Type': 'application/json',
+  },
+  body: JSON.stringify({
+    url: 'https://docs.vz.gay/s/panduan-publik-2026',
+    action: 'inspect',
+  }),
+});
+const { inspection, fileName, wrappedFileName } = await res.json();
+console.log(inspection.allowedToUpload, fileName, wrappedFileName);`,
+          },
+          {
+            lang: 'python',
+            label: 'Python',
+            code: `import requests
+
+res = requests.post(
+    'https://shares.vz.gay/api/v1/vz-package/from-url',
+    headers={'Authorization': 'Bearer vzs_YOUR_API_TOKEN'},
+    json={
+        'url': 'https://docs.vz.gay/s/panduan-publik-2026',
+        'action': 'inspect',
+    },
+)
+print(res.json()['inspection']['matrix'])`,
+          },
+        ],
+        responseJson: `{
+  "sourceLabel": "VZ Docs",
+  "fileName": "panduan-publik-2026.vzdoc",
+  "wrappedFileName": "panduan-publik-2026.vzdoc.zip",
+  "fileSizeBytes": 1842,
+  "inspection": {
+    "allowedToUpload": true,
+    "checksumVerified": true,
+    "matrix": {
+      "view": true,
+      "comments": false,
+      "edit": false,
+      "download": true,
+      "copy": true,
+      "createShortcuts": true
+    }
+  }
+}`,
+      },
     ],
   },
   {

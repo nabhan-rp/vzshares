@@ -88,6 +88,9 @@ npm run cf:build
 
 # 3. Deploy Worker, Assets, Queues, Durable Objects, & Cron ke Cloudflare
 npx wrangler deploy
+
+# (Jika build berjalan di Cloudflare Workers Builds / CI tanpa Docker daemon, lewati rollout image Container:)
+npx wrangler deploy --containers-rollout=none
 ```
 
 Verifikasi paska-deploy pada domain produksi:

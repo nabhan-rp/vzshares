@@ -3,7 +3,7 @@ import type { Metadata } from 'next';
 import { ShareDownloadView } from '@/components/ShareDownloadView';
 import { CANONICAL_ORIGIN } from '@/lib/seo-schema';
 import { toPublicBundle } from '@/lib/shares-core';
-import { getRawBundle } from '@/lib/shares-store';
+import { getRawBundleAsync } from '@/lib/shares-store';
 
 export const dynamic = 'force-dynamic';
 
@@ -13,7 +13,7 @@ export async function generateMetadata({
   params: Promise<{ slug: string }>;
 }): Promise<Metadata> {
   const { slug } = await params;
-  const raw = getRawBundle(slug);
+  const raw = await getRawBundleAsync(slug);
   const title = raw ? `${raw.title} · VZ Shares` : 'Bundel Mirror Tidak Ditemukan · VZ Shares';
   const description = raw
     ? `Unduh ${raw.fileName} melalui ${raw.mirrors.length} mirror dengan pemeriksaan tautan aktif & auto-failover.`
@@ -50,7 +50,7 @@ export default async function ShareSlugPage({
   params: Promise<{ slug: string }>;
 }) {
   const { slug } = await params;
-  const raw = getRawBundle(slug);
+  const raw = await getRawBundleAsync(slug);
 
   if (!raw) {
     return (

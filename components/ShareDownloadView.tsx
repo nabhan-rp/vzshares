@@ -18,6 +18,8 @@ import {
 } from 'lucide-react';
 import {
   formatBytes,
+  formatDateTimeWib,
+  formatInteger,
   formatMirrorExports,
   type ExportFormat,
   type PublicShareBundle,
@@ -120,12 +122,7 @@ export function ShareDownloadView({
     ? `/api/v1/shares/${encodeURIComponent(bundle.slug)}/resolve?redirect=1&password=${encodeURIComponent(unlockedPass)}`
     : `/api/v1/shares/${encodeURIComponent(bundle.slug)}/resolve?redirect=1`;
 
-  const formattedCheckedAt = bundle.lastCheckedAt
-    ? new Intl.DateTimeFormat(locale === 'id' ? 'id-ID' : 'en-US', {
-        dateStyle: 'medium',
-        timeStyle: 'short',
-      }).format(new Date(bundle.lastCheckedAt))
-    : t('Belum diperiksa', 'Not checked');
+  const formattedCheckedAt = formatDateTimeWib(bundle.lastCheckedAt, locale, true);
 
   const exportOutput = useMemo(
     () => formatMirrorExports(bundle, exportFormat),
@@ -158,7 +155,7 @@ export function ShareDownloadView({
               <span className="font-mono tabular-nums">{formatBytes(bundle.fileSizeBytes)}</span>
               <span>·</span>
               <span className="font-mono tabular-nums">
-                {bundle.downloads.toLocaleString()} {t('unduhan', 'downloads')}
+                {formatInteger(bundle.downloads, locale)} {t('unduhan', 'downloads')}
               </span>
             </div>
 

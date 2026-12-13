@@ -2,10 +2,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import { purgeExpiredTransitObjects } from '@/lib/account-vault';
 import { probeBundleMirrors } from '@/lib/mirror-connectors';
 import {
-  getAllRawBundles,
-  getCronSnapshot,
-  recordCronSnapshot,
-  updateBundleMirrors,
+  getAllRawBundlesAsync,
+  getCronSnapshotAsync,
+  recordCronSnapshotAsync,
+  updateBundleMirrorsAsync,
 } from '@/lib/shares-store';
 import { isSameOriginMutation } from '@/lib/vz-accounts';
 
@@ -25,14 +25,14 @@ function isAuthorizedCron(req: NextRequest): boolean {
 
 async function runBatchCheck() {
   const purgedTransitCount = await purgeExpiredTransitObjects();
-  const allBundles = getAllRawBundles();
+  const allBundles = await getAllRawBundlesAsync();
   let checkedMirrors = 0;
   let aliveCount = 0;
   let deadCount = 0;
 
   for (const bundle of allBundles) {
     const updatedMirrors = await probeBundleMirrors(bundle.mirrors);
-    updateBundleMirrors(bundle.slug, updatedMirrors);
+    await updateBundleMirrorsAsync(bundle.slug, updatedMirrors);
     checkedMirrors += updatedMirrors.length;
     for (const m of updatedMirrors) {
       if (m.status === 'alive') aliveCount += 1;
@@ -40,7 +40,7 @@ async function runBatchCheck() {
     }
   }
 
-  const snapshot = recordCronSnapshot({
+  const snapshot = await recordCronSnapshotAsync({
     lastRunAt: new Date().toISOString(),
     checkedBundles: allBundles.length,
     checkedMirrors,
@@ -52,7 +52,7 @@ async function runBatchCheck() {
 }
 
 export async function GET() {
-  return NextResponse.json({ cron: getCronSnapshot() });
+  return NextResponse.json({ cron: await getCronSnapshotAsync() });
 }
 
 export async function POST(req: NextRequest) {

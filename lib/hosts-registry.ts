@@ -235,7 +235,7 @@ export function filterMirrorHosts(
     return [...filtered].sort((a, b) => b.maxSizeMB - a.maxSizeMB || b.reliability - a.reliability);
   }
   if (params.sortBy === 'name') {
-    return [...filtered].sort((a, b) => a.name.localeCompare(b.name));
+    return [...filtered].sort((a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }));
   }
   return filtered;
 }

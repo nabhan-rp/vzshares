@@ -480,3 +480,500 @@ export function recordCronSnapshot(snapshot: Omit<CronRunSnapshot, 'intervalMinu
 export function getAllRawBundles(): ShareBundle[] {
   return Array.from(getStore().bundles.values());
 }
+
+// ── Durable Async Cloudflare D1 + KV Persistence Helpers ────────────────────
+
+interface D1BundleRow {
+  slug: string;
+  title: string;
+  file_name: string;
+  file_size_bytes: number;
+  mime_type: string;
+  sha256: string | null;
+  owner_sub: string | null;
+  owner_label: string;
+  has_password: number;
+  password_salt: string | null;
+  password_hash: string | null;
+  downloads: number;
+  notes: string | null;
+  created_at: string;
+  expires_at: string | null;
+  last_checked_at: string | null;
+}
+
+interface D1MirrorRow {
+  id: string;
+  bundle_slug: string;
+  host_id: string;
+  host_name: string;
+  domain: string;
+  url: string;
+  direct_url: string | null;
+  status: string;
+  http_status: number | null;
+  latency_ms: number | null;
+  retention: string;
+  error_message: string | null;
+  last_checked_at: string | null;
+}
+
+let d1SharesSchemaReady = false;
+
+async function ensureSharesD1Schema(): Promise<void> {
+  if (d1SharesSchemaReady) return;
+  const { DB } = getCloudflareBindings();
+  if (!DB) return;
+  try {
+    await DB.batch([
+      DB.prepare(
+        `CREATE TABLE IF NOT EXISTS share_bundles (
+          slug TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          file_name TEXT NOT NULL,
+          file_size_bytes INTEGER NOT NULL DEFAULT 0,
+          mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+          sha256 TEXT DEFAULT NULL,
+          owner_sub TEXT DEFAULT NULL,
+          owner_label TEXT NOT NULL DEFAULT 'Publik',
+          has_password INTEGER NOT NULL DEFAULT 0,
+          password_salt TEXT DEFAULT NULL,
+          password_hash TEXT DEFAULT NULL,
+          downloads INTEGER NOT NULL DEFAULT 0,
+          notes TEXT DEFAULT NULL,
+          created_at TEXT NOT NULL,
+          expires_at TEXT DEFAULT NULL,
+          last_checked_at TEXT DEFAULT NULL,
+          deleted_at TEXT DEFAULT NULL
+        )`
+      ),
+      DB.prepare(
+        `CREATE TABLE IF NOT EXISTS share_mirrors (
+          id TEXT PRIMARY KEY,
+          bundle_slug TEXT NOT NULL,
+          host_id TEXT NOT NULL,
+          host_name TEXT NOT NULL,
+          domain TEXT NOT NULL,
+          url TEXT NOT NULL,
+          direct_url TEXT DEFAULT NULL,
+          status TEXT NOT NULL DEFAULT 'unchecked',
+          http_status INTEGER DEFAULT NULL,
+          latency_ms INTEGER DEFAULT NULL,
+          retention TEXT NOT NULL DEFAULT 'Sesuai host',
+          error_message TEXT DEFAULT NULL,
+          last_checked_at TEXT DEFAULT NULL
+        )`
+      ),
+      DB.prepare(
+        `CREATE TABLE IF NOT EXISTS cron_link_runs (
+          id TEXT PRIMARY KEY,
+          started_at TEXT NOT NULL,
+          finished_at TEXT NOT NULL,
+          checked_bundles INTEGER NOT NULL DEFAULT 0,
+          checked_mirrors INTEGER NOT NULL DEFAULT 0,
+          alive_count INTEGER NOT NULL DEFAULT 0,
+          dead_count INTEGER NOT NULL DEFAULT 0
+        )`
+      ),
+    ]);
+    d1SharesSchemaReady = true;
+  } catch {
+    // Allow retry on subsequent invocation if transient D1 error
+  }
+}
+
+function mapD1RowsToBundle(row: D1BundleRow, mirrorRows: D1MirrorRow[]): ShareBundle {
+  const mirrors: MirrorEntry[] = mirrorRows.map((m) => ({
+    id: m.id,
+    hostId: m.host_id,
+    hostName: m.host_name,
+    domain: m.domain,
+    url: m.url,
+    directUrl: m.direct_url ?? undefined,
+    status:
+      m.status === 'alive' || m.status === 'degraded' || m.status === 'dead'
+        ? m.status
+        : 'unchecked',
+    httpStatus: m.http_status,
+    latencyMs: m.latency_ms,
+    retention: m.retention || 'Sesuai host',
+    errorMessage: m.error_message ?? undefined,
+    lastCheckedAt: m.last_checked_at,
+  }));
+
+  return {
+    slug: row.slug,
+    title: row.title,
+    fileName: row.file_name,
+    fileSizeBytes: Number(row.file_size_bytes) || 0,
+    mimeType: row.mime_type || 'application/octet-stream',
+    sha256: row.sha256 ?? undefined,
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
+    lastCheckedAt: row.last_checked_at,
+    ownerSub: row.owner_sub,
+    ownerLabel: row.owner_label || 'Publik',
+    hasPassword: Boolean(row.has_password),
+    passwordSalt: row.password_salt ?? undefined,
+    passwordHash: row.password_hash ?? undefined,
+    downloads: Number(row.downloads) || 0,
+    notes: row.notes ?? undefined,
+    mirrors,
+  };
+}
+
+export async function listBundlesAsync(ownerSub?: string | null): Promise<PublicShareBundle[]> {
+  const { DB } = getCloudflareBindings();
+  if (!DB) return listBundles(ownerSub);
+
+  try {
+    await ensureSharesD1Schema();
+    const stmt = ownerSub
+      ? DB.prepare(
+          `SELECT * FROM share_bundles WHERE deleted_at IS NULL AND (owner_sub = ? OR owner_sub = 'vz-public') ORDER BY created_at DESC LIMIT 80`
+        ).bind(ownerSub)
+      : DB.prepare(
+          `SELECT * FROM share_bundles WHERE deleted_at IS NULL ORDER BY created_at DESC LIMIT 80`
+        );
+    const { results: bundleRows } = await stmt.all<D1BundleRow>();
+    if (!bundleRows || bundleRows.length === 0) {
+      return listBundles(ownerSub);
+    }
+
+    const slugs = bundleRows.map((b) => b.slug);
+    const placeholders = slugs.map(() => '?').join(',');
+    const { results: mirrorRows } = await DB.prepare(
+      `SELECT * FROM share_mirrors WHERE bundle_slug IN (${placeholders})`
+    )
+      .bind(...slugs)
+      .all<D1MirrorRow>();
+
+    const mirrorsBySlug = new Map<string, D1MirrorRow[]>();
+    for (const m of mirrorRows || []) {
+      const list = mirrorsBySlug.get(m.bundle_slug) || [];
+      list.push(m);
+      mirrorsBySlug.set(m.bundle_slug, list);
+    }
+
+    const store = getStore();
+    const hydrated = bundleRows.map((row) => {
+      const bundle = mapD1RowsToBundle(row, mirrorsBySlug.get(row.slug) || []);
+      store.bundles.set(bundle.slug, bundle);
+      return toPublicBundle(bundle);
+    });
+    return hydrated;
+  } catch {
+    return listBundles(ownerSub);
+  }
+}
+
+export async function getRawBundleAsync(slug: string): Promise<ShareBundle | null> {
+  const { DB } = getCloudflareBindings();
+  if (!DB) return getRawBundle(slug);
+
+  try {
+    await ensureSharesD1Schema();
+    const row = await DB.prepare(
+      `SELECT * FROM share_bundles WHERE slug = ? AND deleted_at IS NULL LIMIT 1`
+    )
+      .bind(slug)
+      .first<D1BundleRow>();
+    if (!row) {
+      return getRawBundle(slug);
+    }
+
+    const { results: mirrorRows } = await DB.prepare(
+      `SELECT * FROM share_mirrors WHERE bundle_slug = ?`
+    )
+      .bind(slug)
+      .all<D1MirrorRow>();
+    const bundle = mapD1RowsToBundle(row, mirrorRows || []);
+    getStore().bundles.set(slug, bundle);
+    return bundle;
+  } catch {
+    return getRawBundle(slug);
+  }
+}
+
+export async function getAllRawBundlesAsync(): Promise<ShareBundle[]> {
+  const { DB } = getCloudflareBindings();
+  if (!DB) return getAllRawBundles();
+
+  try {
+    await ensureSharesD1Schema();
+    const { results: bundleRows } = await DB.prepare(
+      `SELECT * FROM share_bundles WHERE deleted_at IS NULL ORDER BY created_at DESC LIMIT 120`
+    ).all<D1BundleRow>();
+    if (!bundleRows || bundleRows.length === 0) return getAllRawBundles();
+
+    const slugs = bundleRows.map((b) => b.slug);
+    const placeholders = slugs.map(() => '?').join(',');
+    const { results: mirrorRows } = await DB.prepare(
+      `SELECT * FROM share_mirrors WHERE bundle_slug IN (${placeholders})`
+    )
+      .bind(...slugs)
+      .all<D1MirrorRow>();
+
+    const mirrorsBySlug = new Map<string, D1MirrorRow[]>();
+    for (const m of mirrorRows || []) {
+      const list = mirrorsBySlug.get(m.bundle_slug) || [];
+      list.push(m);
+      mirrorsBySlug.set(m.bundle_slug, list);
+    }
+
+    return bundleRows.map((row) => mapD1RowsToBundle(row, mirrorsBySlug.get(row.slug) || []));
+  } catch {
+    return getAllRawBundles();
+  }
+}
+
+export async function createBundleAsync(input: {
+  slug?: string;
+  title: string;
+  fileName: string;
+  fileSizeBytes: number;
+  mimeType: string;
+  sha256?: string;
+  expiresInDays?: number | null;
+  ownerSub?: string | null;
+  ownerLabel?: string;
+  password?: string;
+  notes?: string;
+  mirrors: MirrorEntry[];
+}): Promise<PublicShareBundle> {
+  const store = getStore();
+  let slug = (input.slug || '').trim().toLowerCase().replace(/[^a-z0-9-]+/g, '').slice(0, 40);
+  if (!slug || store.bundles.has(slug)) {
+    slug = generateBundleSlug(input.title || input.fileName);
+  }
+
+  const now = new Date();
+  const expiresAt =
+    input.expiresInDays && input.expiresInDays > 0
+      ? new Date(now.getTime() + input.expiresInDays * 86_400_000).toISOString()
+      : null;
+
+  const trimmedPass = (input.password || '').trim();
+  const passData = trimmedPass ? hashPassphrase(trimmedPass) : null;
+
+  const bundle: ShareBundle = {
+    slug,
+    title: input.title.trim() || input.fileName,
+    fileName: input.fileName.trim() || 'berkas.bin',
+    fileSizeBytes: Math.max(0, Number(input.fileSizeBytes) || 0),
+    mimeType: input.mimeType || 'application/octet-stream',
+    sha256: input.sha256,
+    createdAt: now.toISOString(),
+    expiresAt,
+    lastCheckedAt: now.toISOString(),
+    ownerSub: input.ownerSub ?? null,
+    ownerLabel: input.ownerLabel || 'Publik',
+    hasPassword: Boolean(passData),
+    passwordSalt: passData?.salt,
+    passwordHash: passData?.hash,
+    downloads: 0,
+    notes: input.notes?.trim() || undefined,
+    mirrors: input.mirrors,
+  };
+
+  store.bundles.set(slug, bundle);
+
+  const { DB } = getCloudflareBindings();
+  if (DB) {
+    try {
+      await ensureSharesD1Schema();
+      const stmts = [
+        DB.prepare(
+          `INSERT INTO share_bundles
+           (slug, title, file_name, file_size_bytes, mime_type, sha256, owner_sub, owner_label, has_password, password_salt, password_hash, downloads, notes, created_at, expires_at, last_checked_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`
+        ).bind(
+          bundle.slug,
+          bundle.title,
+          bundle.fileName,
+          bundle.fileSizeBytes,
+          bundle.mimeType,
+          bundle.sha256 ?? null,
+          bundle.ownerSub,
+          bundle.ownerLabel,
+          bundle.hasPassword ? 1 : 0,
+          bundle.passwordSalt ?? null,
+          bundle.passwordHash ?? null,
+          bundle.notes ?? null,
+          bundle.createdAt,
+          bundle.expiresAt,
+          bundle.lastCheckedAt
+        ),
+        ...bundle.mirrors.map((m) =>
+          DB.prepare(
+            `INSERT INTO share_mirrors
+             (id, bundle_slug, host_id, host_name, domain, url, direct_url, status, http_status, latency_ms, retention, error_message, last_checked_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).bind(
+            m.id,
+            bundle.slug,
+            m.hostId,
+            m.hostName,
+            m.domain,
+            m.url,
+            m.directUrl ?? null,
+            m.status,
+            m.httpStatus,
+            m.latencyMs,
+            m.retention,
+            m.errorMessage ?? null,
+            m.lastCheckedAt
+          )
+        ),
+      ];
+      await DB.batch(stmts);
+    } catch {
+      // Non-fatal D1 write failure preserves in-isolate creation
+    }
+  }
+  await cacheDelete(`share:${slug}`);
+  return toPublicBundle(bundle);
+}
+
+export async function updateBundleMirrorsAsync(
+  slug: string,
+  mirrors: MirrorEntry[]
+): Promise<PublicShareBundle | null> {
+  const existing = await getRawBundleAsync(slug);
+  if (!existing) return null;
+
+  const lastCheckedAt = new Date().toISOString();
+  existing.mirrors = mirrors;
+  existing.lastCheckedAt = lastCheckedAt;
+  getStore().bundles.set(slug, existing);
+
+  const { DB } = getCloudflareBindings();
+  if (DB) {
+    try {
+      await ensureSharesD1Schema();
+      const stmts = [
+        DB.prepare(`UPDATE share_bundles SET last_checked_at = ? WHERE slug = ?`).bind(
+          lastCheckedAt,
+          slug
+        ),
+        ...mirrors.map((m) =>
+          DB.prepare(
+            `UPDATE share_mirrors SET status = ?, http_status = ?, latency_ms = ?, error_message = ?, last_checked_at = ? WHERE id = ?`
+          ).bind(m.status, m.httpStatus, m.latencyMs, m.errorMessage ?? null, m.lastCheckedAt, m.id)
+        ),
+      ];
+      await DB.batch(stmts);
+    } catch {
+      // Non-fatal
+    }
+  }
+  await cacheDelete(`share:${slug}`);
+  return toPublicBundle(existing);
+}
+
+export async function incrementBundleDownloadsAsync(slug: string): Promise<number> {
+  const existing = await getRawBundleAsync(slug);
+  if (!existing) return 0;
+  existing.downloads += 1;
+  getStore().bundles.set(slug, existing);
+
+  const { DB } = getCloudflareBindings();
+  if (DB) {
+    try {
+      await DB.prepare(`UPDATE share_bundles SET downloads = downloads + 1 WHERE slug = ?`)
+        .bind(slug)
+        .run();
+    } catch {
+      // Non-fatal
+    }
+  }
+  return existing.downloads;
+}
+
+export async function deleteBundleAsync(slug: string): Promise<boolean> {
+  const memDeleted = getStore().bundles.delete(slug);
+  let dbDeleted = false;
+  const { DB } = getCloudflareBindings();
+  if (DB) {
+    try {
+      await ensureSharesD1Schema();
+      const res = await DB.prepare(`UPDATE share_bundles SET deleted_at = ? WHERE slug = ?`)
+        .bind(new Date().toISOString(), slug)
+        .run();
+      dbDeleted = Boolean(res?.success);
+    } catch {
+      // Non-fatal
+    }
+  }
+  await cacheDelete(`share:${slug}`);
+  return memDeleted || dbDeleted;
+}
+
+export async function getCronSnapshotAsync(): Promise<CronRunSnapshot> {
+  const { DB } = getCloudflareBindings();
+  if (!DB) return getCronSnapshot();
+
+  try {
+    await ensureSharesD1Schema();
+    const row = await DB.prepare(
+      `SELECT finished_at, checked_bundles, checked_mirrors, alive_count, dead_count
+       FROM cron_link_runs ORDER BY finished_at DESC LIMIT 1`
+    ).first<{
+      finished_at: string;
+      checked_bundles: number;
+      checked_mirrors: number;
+      alive_count: number;
+      dead_count: number;
+    }>();
+    if (!row) return getCronSnapshot();
+    const snap: CronRunSnapshot = {
+      lastRunAt: row.finished_at,
+      checkedBundles: Number(row.checked_bundles) || 0,
+      checkedMirrors: Number(row.checked_mirrors) || 0,
+      aliveCount: Number(row.alive_count) || 0,
+      deadCount: Number(row.dead_count) || 0,
+      intervalMinutes: 30,
+    };
+    getStore().cron = snap;
+    return snap;
+  } catch {
+    return getCronSnapshot();
+  }
+}
+
+export async function recordCronSnapshotAsync(
+  snapshot: Omit<CronRunSnapshot, 'intervalMinutes'>
+): Promise<CronRunSnapshot> {
+  const store = getStore();
+  store.cron = {
+    ...snapshot,
+    intervalMinutes: 30,
+  };
+
+  const { DB } = getCloudflareBindings();
+  if (DB) {
+    try {
+      await ensureSharesD1Schema();
+      const nowIso = snapshot.lastRunAt || new Date().toISOString();
+      await DB.prepare(
+        `INSERT INTO cron_link_runs (id, started_at, finished_at, checked_bundles, checked_mirrors, alive_count, dead_count)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+        .bind(
+          `cron_${Date.now()}`,
+          nowIso,
+          nowIso,
+          snapshot.checkedBundles,
+          snapshot.checkedMirrors,
+          snapshot.aliveCount,
+          snapshot.deadCount
+        )
+        .run();
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  return { ...store.cron };
+}
+

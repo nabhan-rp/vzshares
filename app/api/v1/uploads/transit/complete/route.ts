@@ -9,7 +9,7 @@ import {
 } from '@/lib/account-vault';
 import { fanoutUploadToMirrors } from '@/lib/mirror-connectors';
 import type { MirrorEntry } from '@/lib/shares-core';
-import { createBundle } from '@/lib/shares-store';
+import { createBundleAsync } from '@/lib/shares-store';
 import { getSessionFromRequest, isSameOriginMutation } from '@/lib/vz-accounts';
 import { inspectVzUploadBuffer, wrapVzFileAsZip } from '@/lib/vz-package-guard';
 import { verifyVzPackageWithServiceBinding } from '@/lib/vz-service-bridge';
@@ -137,7 +137,7 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const bundle = createBundle({
+  const bundle = await createBundleAsync({
     title: (body.title || effectiveFileName).trim().slice(0, 120),
     fileName: effectiveFileName,
     fileSizeBytes: fileBuffer.length,

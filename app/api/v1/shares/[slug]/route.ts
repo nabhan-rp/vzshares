@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticateBearerToken } from '@/lib/account-vault';
 import { toPublicBundle } from '@/lib/shares-core';
-import { deleteBundle, getRawBundle, verifyPassphrase } from '@/lib/shares-store';
+import { deleteBundleAsync, getRawBundleAsync, verifyPassphrase } from '@/lib/shares-store';
 import { getSessionFromRequest, isSameOriginMutation } from '@/lib/vz-accounts';
 
 export async function GET(
@@ -9,7 +9,7 @@ export async function GET(
   context: { params: Promise<{ slug: string }> }
 ) {
   const { slug } = await context.params;
-  const raw = getRawBundle(slug);
+  const raw = await getRawBundleAsync(slug);
   if (!raw) {
     return NextResponse.json({ error: 'Bundel mirror tidak ditemukan.' }, { status: 404 });
   }
@@ -40,7 +40,7 @@ export async function POST(
   context: { params: Promise<{ slug: string }> }
 ) {
   const { slug } = await context.params;
-  const raw = getRawBundle(slug);
+  const raw = await getRawBundleAsync(slug);
   if (!raw) {
     return NextResponse.json({ error: 'Bundel mirror tidak ditemukan.' }, { status: 404 });
   }
@@ -73,7 +73,7 @@ export async function DELETE(
   }
 
   const { slug } = await context.params;
-  const raw = getRawBundle(slug);
+  const raw = await getRawBundleAsync(slug);
   if (!raw) {
     return NextResponse.json({ error: 'Bundel tidak ditemukan.' }, { status: 404 });
   }
@@ -84,6 +84,6 @@ export async function DELETE(
     return NextResponse.json({ error: 'Anda tidak memiliki izin menghapus bundel ini.' }, { status: 403 });
   }
 
-  deleteBundle(slug);
+  await deleteBundleAsync(slug);
   return NextResponse.json({ ok: true, slug });
 }

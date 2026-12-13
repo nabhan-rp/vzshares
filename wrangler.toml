@@ -1,8 +1,13 @@
 #:schema node_modules/wrangler/config-schema.json
 name = "vzshares"
-main = ".open-next/worker.js"
+main = "cloudflare/worker-shares.ts"
 compatibility_date = "2026-03-01"
 compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]
+
+routes = [
+  { pattern = "shares.vz.gay/*", zone_name = "vz.gay" },
+  { pattern = "share.vz.gay/*", zone_name = "vz.gay" }
+]
 
 [limits]
 cpu_ms = 30000
@@ -22,11 +27,6 @@ persist = true
 [assets]
 directory = ".open-next/assets"
 binding = "ASSETS"
-
-routes = [
-  { pattern = "shares.vz.gay/*", zone_name = "vz.gay" },
-  { pattern = "share.vz.gay/*", zone_name = "vz.gay" }
-]
 
 # ── 1. Cloudflare D1 (Bundles, Mirror Health, History, Hashed API Tokens & Encrypted Host Keys) ──
 [[d1_databases]]
@@ -93,7 +93,11 @@ max_instances = 4
 [triggers]
 crons = ["*/15 * * * *"]
 
-# ── 8. Cross-Worker Service Bindings (VZ Ecosystem) ──────────────────────────
+# ── 8. Cross-Worker Service Bindings (OpenNext Self + VZ Ecosystem) ──────────
+[[services]]
+binding = "WORKER_SELF_REFERENCE"
+service = "vzshares"
+
 [[services]]
 binding = "VZACCOUNTS"
 service = "vzaccounts"

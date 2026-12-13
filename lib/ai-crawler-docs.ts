@@ -43,6 +43,7 @@ export function generateLlmsConciseText(): string {
 - \`POST /api/v1/shares/:slug/check\` — Run live parallel HTTP mirror health check
 - \`GET /api/v1/shares/:slug/resolve\` — Resolve fastest active mirror (\`?redirect=1\`)
 - \`POST /api/v1/vz-package/inspect\` — Verify \`.vz*\` 6-matrix protection compliance
+- \`POST /api/v1/vz-package/from-url\` — Inspect, download (\`.vz*\` / \`.vz*.zip\`), or publish allowlisted VZ Desk & VZ Library share URLs (\`*.vz.gay\`) to mirrors
 `;
 }
 

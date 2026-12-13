@@ -12,21 +12,13 @@ import {
   RefreshCw,
   Trash2,
 } from 'lucide-react';
-import { formatBytes, type PublicShareBundle } from '@/lib/shares-core';
+import { formatBytes, formatDateTimeWib, formatInteger, type PublicShareBundle } from '@/lib/shares-core';
 import type { CronRunSnapshot } from '@/lib/shares-store';
 import { AccountVaultPanel } from './AccountVaultPanel';
 import { useApp } from './AppProviders';
 
 function formatTime(iso: string | null, locale: 'id' | 'en'): string {
-  if (!iso) return locale === 'id' ? 'Belum diperiksa' : 'Not checked yet';
-  try {
-    return new Intl.DateTimeFormat(locale === 'id' ? 'id-ID' : 'en-US', {
-      dateStyle: 'medium',
-      timeStyle: 'short',
-    }).format(new Date(iso));
-  } catch {
-    return iso;
-  }
+  return formatDateTimeWib(iso, locale, true);
 }
 
 export function BundlesDashboard({
@@ -302,7 +294,7 @@ export function BundlesDashboard({
                       {formatTime(bundle.lastCheckedAt, locale)}
                     </td>
                     <td className="px-4 py-3.5 text-right font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
-                      {bundle.downloads.toLocaleString()}
+                      {formatInteger(bundle.downloads, locale)}
                     </td>
                     <td className="px-4 py-3.5">
                       <div className="flex items-center justify-end gap-1.5">

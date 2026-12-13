@@ -1,9 +1,9 @@
 import { UploadWorkbench } from '@/components/UploadWorkbench';
-import { listBundles } from '@/lib/shares-store';
+import { listBundlesAsync } from '@/lib/shares-store';
 
 export const dynamic = 'force-dynamic';
 
-export default function HomePage() {
-  const initialBundles = listBundles();
+export default async function HomePage() {
+  const initialBundles = await listBundlesAsync();
   return <UploadWorkbench initialBundles={initialBundles} />;
 }

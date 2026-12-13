@@ -1,5 +1,11 @@
 import type {NextConfig} from 'next';
 
+const isCloudflareStandaloneBuild =
+  process.env.OPENNEXT_BUILD === '1' ||
+  process.env.NEXT_PRIVATE_STANDALONE === 'true' ||
+  process.env.CF_PAGES === '1' ||
+  process.env.WORKERS_CI === '1';
+
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   eslint: {
@@ -19,8 +25,12 @@ const nextConfig: NextConfig = {
       },
     ],
   },
-  output: 'standalone',
+  ...(isCloudflareStandaloneBuild ? { output: 'standalone' as const } : {}),
   transpilePackages: ['motion'],
+  experimental: {
+    webpackMemoryOptimizations: true,
+    cpus: 1,
+  },
   webpack: (config, {dev}) => {
     // HMR is disabled in AI Studio via DISABLE_HMR env var.
     // Do not modify—file watching is disabled to prevent flickering during agent edits.

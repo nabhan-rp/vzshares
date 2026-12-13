@@ -1,19 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { probeBundleMirrors } from '@/lib/mirror-connectors';
-import { getRawBundle, updateBundleMirrors } from '@/lib/shares-store';
+import { getRawBundleAsync, updateBundleMirrorsAsync } from '@/lib/shares-store';
 
 export async function POST(
   _req: NextRequest,
   context: { params: Promise<{ slug: string }> }
 ) {
   const { slug } = await context.params;
-  const raw = getRawBundle(slug);
+  const raw = await getRawBundleAsync(slug);
   if (!raw) {
     return NextResponse.json({ error: 'Bundel tidak ditemukan.' }, { status: 404 });
   }
 
   const checked = await probeBundleMirrors(raw.mirrors);
-  const updated = updateBundleMirrors(slug, checked);
+  const updated = await updateBundleMirrorsAsync(slug, checked);
 
   if (!updated) {
     return NextResponse.json({ error: 'Gagal memperbarui status mirror.' }, { status: 500 });
