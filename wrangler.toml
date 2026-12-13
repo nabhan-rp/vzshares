@@ -1,0 +1,147 @@
+#:schema node_modules/wrangler/config-schema.json
+name = "vzshares"
+main = ".open-next/worker.js"
+compatibility_date = "2026-03-01"
+compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]
+
+[limits]
+cpu_ms = 30000
+
+# ── Observability (Logs & Traces) ────────────────────────────────────────────
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+persist = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+persist = true
+
+[assets]
+directory = ".open-next/assets"
+binding = "ASSETS"
+
+routes = [
+  { pattern = "shares.vz.gay/*", zone_name = "vz.gay" },
+  { pattern = "share.vz.gay/*", zone_name = "vz.gay" }
+]
+
+# ── 1. Cloudflare D1 (Bundles, Mirror Health, History, Hashed API Tokens & Encrypted Host Keys) ──
+[[d1_databases]]
+binding = "DB"
+database_name = "vzshares_db"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "cloudflare/migrations"
+
+# ── 2. Cloudflare KV (Auto-Failover Redirect Cache, Rate Limits & OIDC State) ─
+[[kv_namespaces]]
+binding = "SHARE_CACHE"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+# ── 3. Cloudflare R2 (Temporary Transit & Multipart Chunk Staging, 30m Strict Auto-Purge) ──
+#    Objects under "transit/" are strictly purged 30 minutes after upload completion (or abandonment)
+#    by the scheduled cron sweeper (`TRANSIT_RETENTION_SECONDS = "1800"`).
+[[r2_buckets]]
+binding = "TRANSIT_BUCKET"
+bucket_name = "vzshares-transit"
+
+# ── 4. Cloudflare Queues (Async Multi-Mirror Fan-Out & Batched Link-Check Sweeps) ──
+[[queues.producers]]
+binding = "SHARES_FANOUT_QUEUE"
+queue = "vz-shares-fanout"
+
+[[queues.consumers]]
+queue = "vz-shares-fanout"
+max_batch_size = 5
+max_batch_timeout = 10
+max_retries = 3
+
+[[queues.producers]]
+binding = "LINK_CHECK_QUEUE"
+queue = "vz-shares-link-checks"
+
+[[queues.consumers]]
+queue = "vz-shares-link-checks"
+max_batch_size = 20
+max_batch_timeout = 10
+max_retries = 2
+
+# ── 5. Cloudflare Durable Objects (Job Progress Tracker, Cron Lock & Container Proxy) ──
+[[durable_objects.bindings]]
+name = "FANOUT_COORDINATOR"
+class_name = "MirrorFanoutCoordinator"
+
+[[durable_objects.bindings]]
+name = "FANOUT_CONTAINER"
+class_name = "MirrorFanoutContainer"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["MirrorFanoutCoordinator", "MirrorFanoutContainer"]
+
+# ── 6. Cloudflare Containers (Scale-to-Zero Large-File Streaming Fan-Out Pool) ─
+# Auto-sleeps after 1m idle (`sleepAfter = "1m"`). Hybrid load-balanced with Azure Container Apps.
+[[containers]]
+class_name = "MirrorFanoutContainer"
+image = "./cloudflare/Dockerfile.container"
+instance_type = "lite"
+max_instances = 4
+
+# ── 7. Scheduled Cron Trigger (Link-Checker + 30m R2 Transit Auto-Purge Sweep) ─
+[triggers]
+crons = ["*/15 * * * *"]
+
+# ── 8. Cross-Worker Service Bindings (VZ Ecosystem) ──────────────────────────
+[[services]]
+binding = "VZACCOUNTS"
+service = "vzaccounts"
+
+[[services]]
+binding = "VZFILES"
+service = "vzfiles"
+
+[[services]]
+binding = "VZDESK_SERVICE"
+service = "vzdesk"
+
+[[services]]
+binding = "VZLIBRARY_SERVICE"
+service = "vzlibrary"
+
+# ── Public Non-Secret Environment Variables ──────────────────────────────────
+[vars]
+APP_URL = "https://shares.vz.gay"
+APP_DOMAIN = "shares.vz.gay"
+ALT_DOMAIN = "share.vz.gay"
+VZACCOUNTS_ISSUER = "https://accounts.vz.gay"
+VZACCOUNTS_CLIENT_ID = "vzshares"
+VZFILES_BASE_URL = "https://files.vz.gay"
+VZDESK_BASE_URL = "https://desk.vz.gay"
+TRANSIT_RETENTION_SECONDS = "1800"
+COMPANY_NAME = "PT Galeri Langkah Bahagia Yuwana"
+COMPANY_BRAND = "galbay"
+
+# ── Hybrid Container Load Balancing & Circuit Breaker (CF Containers <-> Azure Container Apps) ──
+# Supported FANOUT_ROUTING_MODE values:
+#   - "auto_rotate_hybrid"        (50:50 Round-Robin + instant auto-failover)
+#   - "cf_primary_azure_fallback" (Cloudflare Containers primary + Azure fallback)
+#   - "azure_primary_cf_fallback" (Azure Container Apps primary + Cloudflare fallback)
+#   - "cf_only"                   (Cloudflare Containers only)
+#   - "azure_only"                (Azure Container Apps pool only)
+FANOUT_ROUTING_MODE = "auto_rotate_hybrid"
+FANOUT_CIRCUIT_COOLDOWN_SECONDS = "300"
+FANOUT_REQUEST_TIMEOUT_MS = "15000"
+HYBRID_CF_BUDGET_SHARE = "0.45"
+HYBRID_AZURE_BUDGET_SHARE = "0.50"
+HYBRID_SOFT_CAP_RATIO = "0.85"
+
+# Secrets (configure via `wrangler secret put <KEY>` — NEVER commit values):
+# - SESSION_SECRET
+# - VAULT_ENCRYPTION_KEY
+# - VZACCOUNTS_CLIENT_SECRET
+# - VZ_ECOSYSTEM_API_KEY
+# - CRON_SECRET
+# - AZURE_FANOUT_WORKER_URL    (e.g. https://vzshares-fanout.<region>.azurecontainerapps.io)
+# - AZURE_FANOUT_WORKER_SECRET

@@ -1,0 +1,6 @@
+{
+  "name": "VZ Shares",
+  "description": "Layanan berbagi dan distribusi berkas multi-mirror di shares.vz.gay (alias 301 share.vz.gay) ke puluhan hingga ratusan endpoint publik secara paralel dengan cron link-checker dan auto-failover.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

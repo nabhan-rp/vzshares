@@ -1,0 +1,145 @@
+import { NextRequest, NextResponse } from 'next/server';
+import {
+  abortTransitSession,
+  authenticateBearerToken,
+  initTransitSession,
+  storeTransitChunk,
+} from '@/lib/account-vault';
+import {
+  clampTransitChunkBytes,
+  computeEffectiveUploadLimit,
+  DESKTOP_CHUNK_BYTES,
+  MAX_R2_UPLOAD_PARTS,
+  R2_TRANSIT_MAX_BYTES,
+} from '@/lib/upload-router';
+import { getSessionFromRequest, isSameOriginMutation } from '@/lib/vz-accounts';
+
+export async function POST(req: NextRequest) {
+  const bearer = await authenticateBearerToken(req.headers.get('authorization'));
+  if (!bearer && !isSameOriginMutation(req)) {
+    return NextResponse.json({ error: 'Origin tidak valid.' }, { status: 403 });
+  }
+  const user = getSessionFromRequest(req);
+
+  let body: {
+    fileName?: string;
+    mimeType?: string;
+    totalSize?: number;
+    chunkSize?: number;
+    totalChunks?: number;
+    targetHosts?: string[];
+  };
+
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ error: 'Payload inisialisasi tidak valid.' }, { status: 400 });
+  }
+
+  const targetHosts =
+    Array.isArray(body.targetHosts) && body.targetHosts.length > 0
+      ? body.targetHosts.slice(0, 20)
+      : ['vzfiles', 'catbox', 'litterbox'];
+
+  const totalSize = Math.max(0, Number(body.totalSize) || 0);
+  if (totalSize <= 0) {
+    return NextResponse.json({ error: 'Ukuran berkas harus lebih dari 0 byte.' }, { status: 400 });
+  }
+  if (totalSize > R2_TRANSIT_MAX_BYTES) {
+    return NextResponse.json(
+      { error: 'Ukuran berkas melebihi batas unggahan bertahap (5 GB).' },
+      { status: 413 }
+    );
+  }
+
+  const dynamicLimit = computeEffectiveUploadLimit(targetHosts);
+  if (dynamicLimit.maxBytes !== null && totalSize > dynamicLimit.maxBytes) {
+    return NextResponse.json(
+      {
+        error: dynamicLimit.limitingHost
+          ? `Ukuran berkas melebihi batas ${dynamicLimit.maxLabel} dari ${dynamicLimit.limitingHost.name}.`
+          : `Ukuran berkas melebihi batas ${dynamicLimit.maxLabel} untuk pilihan mirror saat ini.`,
+      },
+      { status: 413 }
+    );
+  }
+
+  // Clamp chunk size into timeout-safe [5 MiB, 10 MiB] range
+  const chunkSize = clampTransitChunkBytes(body.chunkSize ?? DESKTOP_CHUNK_BYTES);
+  const expectedChunks = Math.ceil(totalSize / chunkSize);
+  if (expectedChunks > MAX_R2_UPLOAD_PARTS) {
+    return NextResponse.json(
+      { error: 'Jumlah potongan melebihi batas maksimum sesi unggah.' },
+      { status: 400 }
+    );
+  }
+
+  const totalChunks = Math.max(1, Math.min(MAX_R2_UPLOAD_PARTS, expectedChunks));
+
+  const session = await initTransitSession({
+    ownerSub: bearer?.ownerSub ?? user?.sub ?? null,
+    fileName: (body.fileName || 'berkas.bin').slice(0, 180),
+    mimeType: body.mimeType || 'application/octet-stream',
+    totalSize,
+    chunkSize,
+    totalChunks,
+    targetHosts,
+  });
+
+  return NextResponse.json(
+    {
+      uploadId: session.uploadId,
+      chunkSize: session.chunkSize,
+      totalChunks: session.totalChunks,
+      expiresAt: session.expiresAt,
+    },
+    { status: 201 }
+  );
+}
+
+export async function PUT(req: NextRequest) {
+  const bearer = await authenticateBearerToken(req.headers.get('authorization'));
+  if (!bearer && !isSameOriginMutation(req)) {
+    return NextResponse.json({ error: 'Origin tidak valid.' }, { status: 403 });
+  }
+
+  const uploadId = req.nextUrl.searchParams.get('uploadId') || '';
+  const chunkIndex = Number(req.nextUrl.searchParams.get('chunkIndex'));
+  if (!uploadId || !Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= MAX_R2_UPLOAD_PARTS) {
+    return NextResponse.json({ error: 'Parameter uploadId atau chunkIndex tidak valid.' }, { status: 400 });
+  }
+
+  const rawBytes = Buffer.from(await req.arrayBuffer());
+  if (rawBytes.length === 0 || rawBytes.length > DESKTOP_CHUNK_BYTES) {
+    return NextResponse.json({ error: 'Ukuran potongan berkas tidak valid.' }, { status: 413 });
+  }
+
+  const updated = await storeTransitChunk(uploadId, chunkIndex, rawBytes);
+  if (!updated) {
+    return NextResponse.json({ error: 'Sesi unggahan tidak ditemukan atau sudah selesai.' }, { status: 404 });
+  }
+
+  return NextResponse.json({
+    ok: true,
+    uploadId: updated.uploadId,
+    uploadedChunks: updated.uploadedChunks,
+    totalChunks: updated.totalChunks,
+  });
+}
+
+export async function DELETE(req: NextRequest) {
+  const bearer = await authenticateBearerToken(req.headers.get('authorization'));
+  if (!bearer && !isSameOriginMutation(req)) {
+    return NextResponse.json({ error: 'Origin tidak valid.' }, { status: 403 });
+  }
+
+  const user = getSessionFromRequest(req);
+  const ownerSub = bearer?.ownerSub ?? user?.sub ?? null;
+  const uploadId = (req.nextUrl.searchParams.get('uploadId') || '').trim();
+  if (!uploadId) {
+    return NextResponse.json({ error: 'uploadId diperlukan.' }, { status: 400 });
+  }
+
+  const aborted = await abortTransitSession(uploadId, ownerSub);
+  return NextResponse.json({ ok: aborted, uploadId });
+}
