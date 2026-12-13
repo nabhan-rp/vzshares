@@ -32,13 +32,13 @@ binding = "ASSETS"
 [[d1_databases]]
 binding = "DB"
 database_name = "vzshares_db"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "5573c8e6-79f6-4177-ba4a-967c94789bcf"
 migrations_dir = "cloudflare/migrations"
 
 # ── 2. Cloudflare KV (Auto-Failover Redirect Cache, Rate Limits & OIDC State) ─
 [[kv_namespaces]]
 binding = "SHARE_CACHE"
-id = "REPLACE_WITH_KV_NAMESPACE_ID"
+id = "1f4a2af293da48d885c3ab2ed93c9b50"
 
 # ── 3. Cloudflare R2 (Temporary Transit & Multipart Chunk Staging, 30m Strict Auto-Purge) ──
 #    Objects under "transit/" are strictly purged 30 minutes after upload completion (or abandonment)
