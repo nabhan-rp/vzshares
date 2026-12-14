@@ -83,7 +83,7 @@ jobs:
         run: |
           OWNER_LC="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
           REPO_LC="$(echo "${GITHUB_REPOSITORY#*/}" | tr '[:upper:]' '[:lower:]')"
-          RG="${AZURE_RESOURCE_GROUP:-rg-vzshares-hybrid-id}"
+          RG="${AZURE_RESOURCE_GROUP:-rg-vzshares-hybrid-jp}"
           az containerapp update \
             --name "vzshares-fanout" \
             --resource-group "${RG}" \

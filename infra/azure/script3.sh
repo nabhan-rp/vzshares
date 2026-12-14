@@ -10,8 +10,8 @@ set -euo pipefail
 GITHUB_OWNER="${GITHUB_OWNER:-nabhan-rp}"
 GITHUB_REPO="${GITHUB_REPO:-vzshares}"
 GITHUB_BRANCH="${GITHUB_BRANCH:-main}"
-IMAGE_TAG="${IMAGE_TAG:-latest}"
-RESOURCE_GROUP="${RESOURCE_GROUP:-rg-vzshares-hybrid-id}"
+IMAGE_TAG="${IMAGE_TAG:-auto}"
+RESOURCE_GROUP="${RESOURCE_GROUP:-rg-vzshares-hybrid-jp}"
 APP_NAME="${APP_NAME:-vzshares-fanout}"
 REV_SUFFIX="${REV_SUFFIX:-}"
 
@@ -51,6 +51,26 @@ detect_latest_github_commit() {
   printf '%s|%s' "${sha}" "${msg}"
 }
 
+resolve_ghcr_digest() {
+  local repo_path="$1"
+  local tag="$2"
+  if ! command -v curl >/dev/null 2>&1; then
+    return 0
+  fi
+  local token_json token digest
+  token_json="$(curl -fsSL --max-time 10 "https://ghcr.io/token?service=ghcr.io&scope=repository:${repo_path}:pull" 2>/dev/null || true)"
+  token="$(printf '%s' "${token_json}" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
+  if [[ -z "${token}" ]]; then
+    return 0
+  fi
+  digest="$(curl -fsSI --max-time 10 \
+    -H "Authorization: Bearer ${token}" \
+    -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+    "https://ghcr.io/v2/${repo_path}/manifests/${tag}" 2>/dev/null \
+    | tr -d '\r' | awk 'tolower($1)=="docker-content-digest:" {print $2; exit}')"
+  printf '%s' "${digest}"
+}
+
 echo "==> [1/3] Memverifikasi sesi Azure CLI & mendeteksi commit terbaru GitHub..."
 SUB_INFO="$(az account show --query "{name:name, id:id}" -o tsv)"
 GH_INFO="$(detect_latest_github_commit)"
@@ -67,7 +87,35 @@ else
   echo "    GitHub API tidak terjangkau; fallback ke suffix waktu UTC."
 fi
 
-if [[ "${IMAGE_TAG}" != "latest" && "${IMAGE_TAG}" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+REPO_PATH="${GITHUB_OWNER,,}/${GITHUB_REPO,,}-fanout"
+IMAGE_BASE="ghcr.io/${REPO_PATH}"
+IMAGE_REF=""
+
+if [[ "${IMAGE_TAG}" == "auto" || "${IMAGE_TAG}" == "latest" ]]; then
+  # Azure Express Container Apps Environment sering menyimpan cache tag mutable :latest.
+  # Prioritaskan tag commit SHA immutable (jika tersedia di GHCR) atau digest @sha256 dari :latest.
+  if [[ -n "${LATEST_SHA}" ]]; then
+    SHA_DIGEST="$(resolve_ghcr_digest "${REPO_PATH}" "${LATEST_SHA}")"
+    if [[ -n "${SHA_DIGEST}" ]]; then
+      IMAGE_REF="${IMAGE_BASE}:${LATEST_SHA}"
+      IMAGE_TAG="${LATEST_SHA}"
+    fi
+  fi
+  if [[ -z "${IMAGE_REF}" ]]; then
+    LATEST_DIGEST="$(resolve_ghcr_digest "${REPO_PATH}" "latest")"
+    if [[ -n "${LATEST_DIGEST}" ]]; then
+      IMAGE_REF="${IMAGE_BASE}@${LATEST_DIGEST}"
+      IMAGE_TAG="${LATEST_DIGEST}"
+    else
+      IMAGE_REF="${IMAGE_BASE}:latest"
+      IMAGE_TAG="latest"
+    fi
+  fi
+else
+  IMAGE_REF="${IMAGE_BASE}:${IMAGE_TAG}"
+fi
+
+if [[ "${IMAGE_TAG}" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
   SHA7="${IMAGE_TAG:0:7}"
 fi
 
@@ -79,16 +127,17 @@ fi
 
 echo "    Langganan      : ${SUB_INFO}"
 echo "    Resource Group : ${RESOURCE_GROUP}"
-echo "    Image Tag      : :${IMAGE_TAG}"
-echo "    Revision Suffix: ${REV_SUFFIX}"
+echo "    Image Ref      : ${IMAGE_REF}"
+echo "    Rollout Marker : ${REV_SUFFIX}"
 
 echo "==> [2/3] Memperbarui Azure Container App '${APP_NAME}'..."
-IMAGE_REF="ghcr.io/${GITHUB_OWNER,,}/${GITHUB_REPO,,}-fanout:${IMAGE_TAG}"
+# Gunakan image ref immutable (SHA/digest) + env var ROLLOUT_REV (bukan --revision-suffix)
+# agar kompatibel penuh dengan Azure Express Container Apps Environment & tidak memakai cache :latest.
 az containerapp update \
   --name "${APP_NAME}" \
   --resource-group "${RESOURCE_GROUP}" \
   --image "${IMAGE_REF}" \
-  --revision-suffix "${REV_SUFFIX}" \
+  --set-env-vars "ROLLOUT_REV=${REV_SUFFIX}" \
   --min-replicas 0 \
   --output table
 
@@ -102,6 +151,7 @@ echo "    Image : ${RUNNING_IMAGE}"
 echo "    URL   : https://${FQDN}/health"
 
 if command -v curl >/dev/null 2>&1; then
+  sleep 3
   if curl -fsS --max-time 60 "https://${FQDN}/health"; then
     echo ""
   else
@@ -109,4 +159,4 @@ if command -v curl >/dev/null 2>&1; then
   fi
 fi
 
-echo "Selesai! Azure Container App '${APP_NAME}' diperbarui ke :${IMAGE_TAG} (revision suffix: ${REV_SUFFIX})."
+echo "Selesai! Azure Container App '${APP_NAME}' diperbarui ke ${IMAGE_REF} (marker: ${REV_SUFFIX})."
