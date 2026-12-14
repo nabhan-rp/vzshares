@@ -10,12 +10,18 @@ import {
   Copy,
   Download,
   ExternalLink,
+  KeyRound,
+  LayoutDashboard,
   Loader2,
   Lock,
+  LogIn,
+  PauseCircle,
   RefreshCw,
+  Shield,
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
+import type { ShareAccessEvaluationResult } from '@/lib/access-policy';
 import {
   formatBytes,
   formatDateTimeWib,
@@ -29,15 +35,24 @@ import { useApp } from './AppProviders';
 export function ShareDownloadView({
   initialBundle,
   initiallyLocked,
+  initialAccess,
+  initialKey,
 }: {
   initialBundle: PublicShareBundle;
   initiallyLocked: boolean;
+  initialAccess?: ShareAccessEvaluationResult | null;
+  initialKey?: string;
 }) {
-  const { t, locale } = useApp();
+  const { t, locale, setAccountModalOpen } = useApp();
   const [bundle, setBundle] = useState<PublicShareBundle>(initialBundle);
   const [locked, setLocked] = useState<boolean>(initiallyLocked);
+  const [accessState, setAccessState] = useState<ShareAccessEvaluationResult | null>(
+    initialAccess ?? null
+  );
   const [passInput, setPassInput] = useState('');
+  const [keyInput, setKeyInput] = useState(initialKey || '');
   const [unlockedPass, setUnlockedPass] = useState('');
+  const [unlockedKey, setUnlockedKey] = useState(initialKey || '');
   const [unlockError, setUnlockError] = useState<string | null>(null);
   const [unlocking, setUnlocking] = useState(false);
 
@@ -51,11 +66,25 @@ export function ShareDownloadView({
     [bundle]
   );
 
+  const isOwnerBypass = accessState?.code === 'owner_bypass';
+  const isPausedGate = locked && accessState?.code === 'paused';
+  const isExpiredGate = locked && accessState?.code === 'expired';
+  const isSsoGate = locked && accessState?.code === 'sso_required';
+  const isAllowlistDenied = locked && accessState?.code === 'email_not_allowed';
+  const needsKeyInput = Boolean(locked && (accessState?.needsKey || bundle.requireKey));
+  const needsPinInput = Boolean(locked && (accessState?.needsPin || bundle.hasPassword));
+
   const handleUnlock = async (e: React.FormEvent) => {
     e.preventDefault();
     setUnlockError(null);
-    if (!passInput.trim()) {
-      setUnlockError(t('Masukkan kata sandi bundel terlebih dahulu.', 'Please enter the bundle password.'));
+    if (needsKeyInput && !keyInput.trim()) {
+      setUnlockError(
+        t('Masukkan Kunci Undangan (?key=...) terlebih dahulu.', 'Please enter the Personal Invite Key (?key=...).')
+      );
+      return;
+    }
+    if (needsPinInput && !passInput.trim()) {
+      setUnlockError(t('Masukkan PIN / kata sandi bundel terlebih dahulu.', 'Please enter the bundle PIN / password.'));
       return;
     }
 
@@ -64,15 +93,25 @@ export function ShareDownloadView({
       const res = await fetch(`/api/v1/shares/${encodeURIComponent(bundle.slug)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: passInput }),
+        body: JSON.stringify({
+          password: passInput,
+          key: keyInput.trim() || undefined,
+        }),
       });
-      const data = (await res.json()) as { bundle?: PublicShareBundle; error?: string };
+      const data = (await res.json()) as {
+        bundle?: PublicShareBundle;
+        access?: ShareAccessEvaluationResult;
+        error?: string;
+      };
       if (!res.ok || !data.bundle) {
-        setUnlockError(data.error || t('Kata sandi salah.', 'Incorrect password.'));
+        if (data.access) setAccessState(data.access);
+        setUnlockError(data.error || t('Akses ditolak. Periksa PIN atau kunci undangan Anda.', 'Access denied. Check your PIN or invite key.'));
         return;
       }
       setBundle(data.bundle);
+      setAccessState(data.access ?? null);
       setUnlockedPass(passInput);
+      setUnlockedKey(keyInput.trim());
       setLocked(false);
     } finally {
       setUnlocking(false);
@@ -87,10 +126,11 @@ export function ShareDownloadView({
         method: 'POST',
       });
       if (res.ok) {
-        // Re-fetch with password if unlocked so URLs remain visible
-        const detailUrl = unlockedPass
-          ? `/api/v1/shares/${encodeURIComponent(bundle.slug)}?password=${encodeURIComponent(unlockedPass)}`
-          : `/api/v1/shares/${encodeURIComponent(bundle.slug)}`;
+        const params = new URLSearchParams();
+        if (unlockedPass) params.set('password', unlockedPass);
+        if (unlockedKey) params.set('key', unlockedKey);
+        const qs = params.toString();
+        const detailUrl = `/api/v1/shares/${encodeURIComponent(bundle.slug)}${qs ? `?${qs}` : ''}`;
         const detailRes = await fetch(detailUrl, { cache: 'no-store' });
         if (detailRes.ok) {
           const detailData = (await detailRes.json()) as { bundle?: PublicShareBundle };
@@ -118,9 +158,12 @@ export function ShareDownloadView({
     }
   };
 
-  const resolveDownloadHref = unlockedPass
-    ? `/api/v1/shares/${encodeURIComponent(bundle.slug)}/resolve?redirect=1&password=${encodeURIComponent(unlockedPass)}`
-    : `/api/v1/shares/${encodeURIComponent(bundle.slug)}/resolve?redirect=1`;
+  const resolveDownloadHref = useMemo(() => {
+    const params = new URLSearchParams({ redirect: '1' });
+    if (unlockedPass) params.set('password', unlockedPass);
+    if (unlockedKey) params.set('key', unlockedKey);
+    return `/api/v1/shares/${encodeURIComponent(bundle.slug)}/resolve?${params.toString()}`;
+  }, [bundle.slug, unlockedPass, unlockedKey]);
 
   const formattedCheckedAt = formatDateTimeWib(bundle.lastCheckedAt, locale, true);
 
@@ -133,11 +176,15 @@ export function ShareDownloadView({
     <div className="mx-auto max-w-5xl px-4 py-8 sm:px-6 sm:py-10">
       <div className="mb-5 flex items-center justify-between gap-4">
         <Link
-          href="/bundles"
+          href={isOwnerBypass ? '/dashboard' : '/bundles'}
           className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-950 dark:text-slate-400 dark:hover:text-white"
         >
           <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          <span>{t('Kembali ke Daftar Bundel', 'Back to Bundles')}</span>
+          <span>
+            {isOwnerBypass
+              ? t('Kembali ke Dashboard Pemilik', 'Back to Owner Dashboard')
+              : t('Kembali ke Direktori Publik', 'Back to Public Directory')}
+          </span>
         </Link>
 
         <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
@@ -145,11 +192,41 @@ export function ShareDownloadView({
         </span>
       </div>
 
+      {/* Owner Bypass Banner */}
+      {isOwnerBypass && (
+        <div
+          role="status"
+          className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-blue-50/80 px-4 py-3 text-xs text-blue-900 dark:border-blue-900/60 dark:bg-blue-950/30 dark:text-blue-200"
+        >
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+            <span>
+              {t(
+                'Mode Pemilik Aktif — gerbang privasi/PIN/jeda dilewati otomatis untuk akun Anda.',
+                'Owner Mode Active — privacy, PIN, and pause gates are bypassed automatically for your account.'
+              )}
+              {bundle.isActive === false && (
+                <strong className="ml-1.5 text-amber-700 dark:text-amber-300">
+                  ({t('Sedang Dijeda untuk Pengunjung', 'Currently Paused for Visitors')})
+                </strong>
+              )}
+            </span>
+          </div>
+          <Link
+            href="/dashboard"
+            className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 font-semibold text-white hover:bg-blue-700"
+          >
+            <LayoutDashboard className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{t('Kelola di Dashboard', 'Manage in Dashboard')}</span>
+          </Link>
+        </div>
+      )}
+
       {/* Main File & Auto-Failover Header Card */}
       <section className="rounded-xl border border-slate-200 bg-white p-6 dark:border-[#232732] dark:bg-[#101319]">
         <div className="flex flex-col gap-5 lg:flex-row lg:items-start lg:justify-between">
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
               <span>{bundle.fileName}</span>
               <span>·</span>
               <span className="font-mono tabular-nums">{formatBytes(bundle.fileSizeBytes)}</span>
@@ -157,6 +234,20 @@ export function ShareDownloadView({
               <span className="font-mono tabular-nums">
                 {formatInteger(bundle.downloads, locale)} {t('unduhan', 'downloads')}
               </span>
+              {bundle.visibility === 'stealth' && (
+                <>
+                  <span>·</span>
+                  <span className="font-mono text-amber-600 dark:text-amber-400">Stealth</span>
+                </>
+              )}
+              {bundle.visibility === 'private' && (
+                <>
+                  <span>·</span>
+                  <span className="font-mono text-violet-600 dark:text-violet-400">
+                    {t('Privat', 'Private')}
+                  </span>
+                </>
+              )}
             </div>
 
             <h1 className="mt-2 font-display text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl dark:text-white">
@@ -170,7 +261,7 @@ export function ShareDownloadView({
             {bundle.sha256 && (
               <div className="mt-3 flex flex-wrap items-center gap-2 font-mono text-xs text-slate-500 dark:text-slate-400">
                 <span className="font-semibold text-slate-700 dark:text-slate-300">SHA-256:</span>
-                <span className="truncate max-w-[320px] sm:max-w-md">{bundle.sha256}</span>
+                <span className="max-w-[320px] truncate sm:max-w-md">{bundle.sha256}</span>
                 <button
                   type="button"
                   onClick={() => void handleCopy(bundle.sha256!, 'sha256')}
@@ -263,38 +354,129 @@ export function ShareDownloadView({
         </div>
       )}
 
-      {/* Password Gate OR Full Mirror Table + Share Exports */}
-      {locked ? (
-        <section className="mt-6 rounded-xl border border-slate-200 bg-white p-6 text-center dark:border-[#232732] dark:bg-[#101319]">
-          <Lock className="mx-auto h-7 w-7 text-amber-500" aria-hidden="true" />
+      {/* Access Policy Gates OR Full Mirror Table + Share Exports */}
+      {isPausedGate ? (
+        <section className="mt-6 rounded-xl border border-amber-200 bg-white p-8 text-center dark:border-amber-900/50 dark:bg-[#101319]">
+          <PauseCircle className="mx-auto h-8 w-8 text-amber-500" aria-hidden="true" />
           <h2 className="mt-3 font-display text-lg font-bold text-slate-950 dark:text-white">
-            {t('Bundel Ini Dilindungi Kata Sandi', 'This Bundle is Password Protected')}
+            {t('Tautan Sedang Dijeda Sementara', 'Link Temporarily Paused')}
           </h2>
-          <p className="mx-auto mt-1 max-w-md text-sm text-slate-600 dark:text-slate-400">
+          <p className="mx-auto mt-1.5 max-w-md text-sm text-slate-600 dark:text-slate-400">
             {t(
-              'Masukkan kata sandi untuk membuka tautan mirror dan tombol unduh auto-failover.',
-              'Enter the passphrase to unlock mirror URLs and auto-failover downloads.'
+              'Pemilik menonaktifkan tautan ini untuk sementara waktu. Silakan coba kembali nanti.',
+              'The owner has temporarily paused this link. Please check back later.'
             )}
           </p>
+        </section>
+      ) : isExpiredGate ? (
+        <section className="mt-6 rounded-xl border border-red-200 bg-white p-8 text-center dark:border-red-900/50 dark:bg-[#101319]">
+          <XCircle className="mx-auto h-8 w-8 text-red-500" aria-hidden="true" />
+          <h2 className="mt-3 font-display text-lg font-bold text-slate-950 dark:text-white">
+            {t('Masa Aktif Tautan Telah Berakhir', 'Share Link Expired')}
+          </h2>
+          <p className="mx-auto mt-1.5 max-w-md text-sm text-slate-600 dark:text-slate-400">
+            {t(
+              'Tautan bundel ini melewati batas masa aktif yang ditetapkan pemiliknya.',
+              'This bundle link has passed the expiration date set by its owner.'
+            )}
+          </p>
+        </section>
+      ) : isSsoGate ? (
+        <section className="mt-6 rounded-xl border border-violet-200 bg-white p-8 text-center dark:border-violet-900/50 dark:bg-[#101319]">
+          <Shield className="mx-auto h-8 w-8 text-violet-600 dark:text-violet-400" aria-hidden="true" />
+          <h2 className="mt-3 font-display text-lg font-bold text-slate-950 dark:text-white">
+            {t('Tautan Privat — Wajib Masuk Akun VZ', 'Private Link — VZ Account Required')}
+          </h2>
+          <p className="mx-auto mt-1.5 max-w-md text-sm text-slate-600 dark:text-slate-400">
+            {t(
+              'Tautan ini dibatasi khusus pengguna yang masuk dengan Akun VZ (accounts.vz.gay).',
+              'This link is restricted to signed-in VZ Accounts users.'
+            )}
+          </p>
+          <button
+            type="button"
+            onClick={() => setAccountModalOpen(true)}
+            className="mt-5 inline-flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700"
+          >
+            <LogIn className="h-4 w-4" aria-hidden="true" />
+            <span>{t('Masuk dengan Akun VZ', 'Sign in with VZ Accounts')}</span>
+          </button>
+        </section>
+      ) : isAllowlistDenied ? (
+        <section className="mt-6 rounded-xl border border-red-200 bg-white p-8 text-center dark:border-red-900/50 dark:bg-[#101319]">
+          <Shield className="mx-auto h-8 w-8 text-red-500" aria-hidden="true" />
+          <h2 className="mt-3 font-display text-lg font-bold text-slate-950 dark:text-white">
+            {t('Email Tidak Terdaftar di Allowlist', 'Email Not on Allowlist')}
+          </h2>
+          <p className="mx-auto mt-1.5 max-w-md text-sm text-slate-600 dark:text-slate-400">
+            {t(
+              'Akun VZ yang sedang Anda gunakan tidak termasuk dalam daftar email yang diizinkan pemilik bundel ini.',
+              'Your current VZ Account email is not on the allowlist configured by the bundle owner.'
+            )}
+          </p>
+        </section>
+      ) : locked ? (
+        <section className="mt-6 rounded-xl border border-slate-200 bg-white p-6 text-center dark:border-[#232732] dark:bg-[#101319]">
+          {needsKeyInput && !needsPinInput ? (
+            <KeyRound className="mx-auto h-7 w-7 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+          ) : (
+            <Lock className="mx-auto h-7 w-7 text-amber-500" aria-hidden="true" />
+          )}
+          <h2 className="mt-3 font-display text-lg font-bold text-slate-950 dark:text-white">
+            {needsKeyInput && needsPinInput
+              ? t('Bundel Ini Memerlukan Kunci Undangan & PIN', 'Invite Key & PIN Required')
+              : needsKeyInput
+                ? t('Bundel Ini Memerlukan Kunci Undangan Pribadi', 'Personal Invite Key Required')
+                : t('Bundel Ini Dilindungi PIN / Sandi', 'This Bundle is PIN / Password Protected')}
+          </h2>
+          <p className="mx-auto mt-1 max-w-md text-sm text-slate-600 dark:text-slate-400">
+            {accessState
+              ? locale === 'en'
+                ? accessState.messageEn
+                : accessState.messageId
+              : t(
+                  'Masukkan kredensial untuk membuka daftar mirror dan tombol unduh auto-failover.',
+                  'Enter credentials to unlock mirror URLs and auto-failover downloads.'
+                )}
+          </p>
 
-          <form onSubmit={handleUnlock} className="mx-auto mt-5 flex max-w-sm flex-col gap-3 sm:flex-row">
-            <label htmlFor="unlock-pass" className="sr-only">
-              {t('Kata sandi bundel', 'Bundle password')}
-            </label>
-            <input
-              id="unlock-pass"
-              type="password"
-              value={passInput}
-              onChange={(e) => setPassInput(e.target.value)}
-              placeholder={t('Masukkan kata sandi...', 'Enter password...')}
-              className="flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none dark:border-[#2C3240] dark:bg-[#0B0E14] dark:text-slate-100"
-            />
+          <form onSubmit={handleUnlock} className="mx-auto mt-5 flex max-w-md flex-col gap-3">
+            {needsKeyInput && (
+              <div>
+                <label htmlFor="unlock-key" className="sr-only">
+                  {t('Kunci undangan pribadi', 'Personal invite key')}
+                </label>
+                <input
+                  id="unlock-key"
+                  type="text"
+                  value={keyInput}
+                  onChange={(e) => setKeyInput(e.target.value)}
+                  placeholder={t('Tempel kunci undangan (pk_...)', 'Paste invite key (pk_...)')}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 font-mono text-sm text-slate-900 focus:border-blue-500 focus:outline-none dark:border-[#2C3240] dark:bg-[#0B0E14] dark:text-slate-100"
+                />
+              </div>
+            )}
+            {needsPinInput && (
+              <div>
+                <label htmlFor="unlock-pass" className="sr-only">
+                  {t('PIN atau kata sandi bundel', 'Bundle PIN or password')}
+                </label>
+                <input
+                  id="unlock-pass"
+                  type="password"
+                  value={passInput}
+                  onChange={(e) => setPassInput(e.target.value)}
+                  placeholder={t('Masukkan PIN / kata sandi...', 'Enter PIN / password...')}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none dark:border-[#2C3240] dark:bg-[#0B0E14] dark:text-slate-100"
+                />
+              </div>
+            )}
             <button
               type="submit"
               disabled={unlocking}
-              className="rounded-lg bg-blue-600 px-5 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60 dark:hover:bg-blue-500"
+              className="rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60 dark:hover:bg-blue-500"
             >
-              {unlocking ? t('Membuka...', 'Unlocking...') : t('Buka Bundel', 'Unlock')}
+              {unlocking ? t('Membuka...', 'Unlocking...') : t('Buka Bundel', 'Unlock Bundle')}
             </button>
           </form>
 

@@ -7,6 +7,7 @@ import {
   BookOpen,
   ExternalLink,
   FolderSync,
+  LayoutDashboard,
   LogIn,
   LogOut,
   Menu,
@@ -47,8 +48,9 @@ export function SiteHeader() {
 
   const navItems = [
     { href: '/', label: t('Unggah', 'Upload'), icon: Upload },
+    { href: '/dashboard', label: t('Dashboard', 'Dashboard'), icon: LayoutDashboard },
     { href: '/hosts', label: t('Daftar Mirror', 'Mirrors'), icon: Server },
-    { href: '/bundles', label: t('Bundel & Checker', 'Bundles & Checker'), icon: FolderSync },
+    { href: '/bundles', label: t('Direktori Publik', 'Public Directory'), icon: FolderSync },
     { href: '/docs', label: t('Dokumentasi', 'Docs'), icon: BookOpen },
   ];
 
@@ -321,6 +323,14 @@ export function SiteHeader() {
                     {user.email || user.sub}
                   </div>
                 </div>
+                <Link
+                  href="/dashboard"
+                  onClick={() => setAccountModalOpen(false)}
+                  className="flex w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-blue-700 dark:hover:bg-blue-500"
+                >
+                  <LayoutDashboard className="h-4 w-4" aria-hidden="true" />
+                  <span>{t('Buka Dashboard Kelola Tautan', 'Open Link Management Dashboard')}</span>
+                </Link>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <a
                     href="https://myaccount.vz.gay"

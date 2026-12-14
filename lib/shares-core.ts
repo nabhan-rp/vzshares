@@ -1,3 +1,8 @@
+import type {
+  ShareAccessMode,
+  SharePrivacyPreset,
+  ShareVisibility,
+} from './access-policy';
 import { HOST_MAP } from './hosts-registry';
 
 export type MirrorStatus = 'alive' | 'degraded' | 'dead' | 'unchecked';
@@ -33,6 +38,16 @@ export interface ShareBundle {
   hasPassword: boolean;
   passwordSalt?: string;
   passwordHash?: string;
+  visibility?: ShareVisibility;
+  privacyPreset?: SharePrivacyPreset;
+  accessMode?: ShareAccessMode;
+  allowedEmails?: string[];
+  requireKey?: boolean;
+  isActive?: boolean;
+  isRevoked?: boolean;
+  revokedAt?: string | null;
+  rotatedFromSlug?: string | null;
+  updatedAt?: string | null;
   downloads: number;
   mirrors: MirrorEntry[];
   notes?: string;
@@ -43,6 +58,28 @@ export interface PublicShareBundle extends Omit<ShareBundle, 'passwordSalt' | 'p
   primaryMirrorId: string | null;
   canonicalUrl: string;
   aliasUrl: string;
+}
+
+export interface ShareSlugTombstone {
+  slug: string;
+  ownerSub: string;
+  bundleTitle: string;
+  replacedBySlug: string | null;
+  reason: string;
+  revokedAt: string;
+  reclaimedAt: string | null;
+}
+
+export interface PublicShareAccessKey {
+  id: string;
+  bundleSlug: string;
+  label: string;
+  keyPrefix: string;
+  maxUses: number | null;
+  usedCount: number;
+  expiresAt: string | null;
+  createdAt: string;
+  lastUsedAt: string | null;
 }
 
 export interface BundleHealthSummary {

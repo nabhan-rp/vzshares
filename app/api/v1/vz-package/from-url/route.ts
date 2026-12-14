@@ -6,6 +6,12 @@ import type { MirrorEntry } from '@/lib/shares-core';
 import { createBundleAsync } from '@/lib/shares-store';
 import { computeEffectiveUploadLimit } from '@/lib/upload-router';
 import { getSessionFromRequest, isSameOriginMutation } from '@/lib/vz-accounts';
+import {
+  normalizeAllowedEmails,
+  type ShareAccessMode,
+  type SharePrivacyPreset,
+  type ShareVisibility,
+} from '@/lib/access-policy';
 import { ingestVzDeskLinkToPackage } from '@/lib/vz-desk-url-ingest';
 import { wrapVzFileAsZip } from '@/lib/vz-package-guard';
 
@@ -16,8 +22,14 @@ interface FromUrlRequestBody {
   includeSourceUrl?: boolean;
   hostIds?: string[];
   hosts?: string | string[];
+  slug?: string;
   title?: string;
   password?: string;
+  privacyPreset?: SharePrivacyPreset;
+  visibility?: ShareVisibility;
+  accessMode?: ShareAccessMode;
+  allowedEmails?: string[] | string;
+  requireKey?: boolean;
   expiresInDays?: number | null;
   notes?: string;
   apiKeys?: Record<string, string>;
@@ -223,19 +235,45 @@ export async function POST(req: NextRequest) {
     ingest.inspection.title ||
     effectiveFileName;
 
-  const bundle = await createBundleAsync({
-    title: resolvedTitle.slice(0, 120),
-    fileName: effectiveFileName,
-    fileSizeBytes: fileBuffer.length,
-    mimeType: effectiveMimeType,
-    sha256,
-    expiresInDays,
-    ownerSub,
-    ownerLabel,
-    password: typeof body.password === 'string' && body.password.trim() ? body.password.trim().slice(0, 80) : undefined,
-    notes: typeof body.notes === 'string' && body.notes.trim() ? body.notes.trim().slice(0, 500) : undefined,
-    mirrors: combinedMirrors,
-  });
+  const trimmedPassword =
+    typeof body.password === 'string' && body.password.trim() ? body.password.trim().slice(0, 80) : undefined;
+  if (
+    (body.privacyPreset === 'public_locked' || body.privacyPreset === 'stealth_locked') &&
+    !trimmedPassword
+  ) {
+    return NextResponse.json(
+      { error: 'Mode privasi terkunci (PIN) mewajibkan kata sandi/PIN.' },
+      { status: 400 }
+    );
+  }
+
+  let bundle;
+  try {
+    bundle = await createBundleAsync({
+      slug: typeof body.slug === 'string' && body.slug.trim() ? body.slug.trim().slice(0, 64) : undefined,
+      title: resolvedTitle.slice(0, 120),
+      fileName: effectiveFileName,
+      fileSizeBytes: fileBuffer.length,
+      mimeType: effectiveMimeType,
+      sha256,
+      expiresInDays,
+      ownerSub,
+      ownerLabel,
+      password: trimmedPassword,
+      privacyPreset: body.privacyPreset,
+      visibility: body.visibility,
+      accessMode: body.accessMode,
+      allowedEmails: normalizeAllowedEmails(body.allowedEmails),
+      requireKey: Boolean(body.requireKey),
+      notes: typeof body.notes === 'string' && body.notes.trim() ? body.notes.trim().slice(0, 500) : undefined,
+      mirrors: combinedMirrors,
+    });
+  } catch (slugErr) {
+    return NextResponse.json(
+      { error: slugErr instanceof Error ? slugErr.message : 'Slug kustom tidak tersedia.' },
+      { status: 409 }
+    );
+  }
 
   return NextResponse.json(
     {

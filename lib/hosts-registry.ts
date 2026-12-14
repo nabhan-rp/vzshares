@@ -173,10 +173,10 @@ export const UPLOAD_PROFILES: UploadProfilePreset[] = [
   },
   {
     id: 'berkas-besar',
-    nameId: 'Berkas Besar & Tanpa Batas (5 Mirror)',
-    nameEn: 'Large & Unlimited Files (5 Mirrors)',
-    descId: 'Mirror unggah langsung berkapasitas gigabita hingga tanpa batas (VZ Files, Gofile, VikingFile, Buzzheavier, Pixeldrain).',
-    descEn: 'Direct-upload mirrors supporting multi-gigabyte to unlimited archives (VZ Files, Gofile, VikingFile, Buzzheavier, Pixeldrain).',
+    nameId: 'Berkas Besar · Tanpa R2 (5 Mirror)',
+    nameEn: 'Large Files · Zero-R2 (5 Mirrors)',
+    descId: 'Alur 1 — 100% langsung dari browser ke 5 mirror tanpa transit R2 (VZ Files, Gofile, VikingFile, Buzzheavier, Pixeldrain).',
+    descEn: 'Flow 1 — 100% direct browser upload to 5 mirrors with zero R2 transit (VZ Files, Gofile, VikingFile, Buzzheavier, Pixeldrain).',
     hostIds: ['vzfiles', 'gofile', 'vikingfile', 'buzzheavier', 'pixeldrain'],
   },
   {

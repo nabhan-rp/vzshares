@@ -6,6 +6,7 @@ import {
   getTransitSession,
   initTransitSession,
   readTransitChunkStream,
+  readTransitSingleFileStream,
   storeTransitChunk,
 } from '@/lib/account-vault';
 import { getCloudflareBindings } from '@/lib/cf-env';
@@ -58,8 +59,9 @@ function isAuthorizedInternalContainer(req: NextRequest): boolean {
 }
 
 /**
- * Authenticated zero-buffer R2 chunk stream for Hybrid Container fan-out workers
- * (Azure Container Apps & Cloudflare Containers), following VZ Convert's zero-RAM pattern.
+ * Authenticated zero-buffer R2 stream for Hybrid Container fan-out workers
+ * (Azure Container Apps & Cloudflare Containers), supporting both single-file deduplicated
+ * objects (`singleFile=1`) and per-chunk fallback (`chunkIndex=...`).
  */
 export async function GET(req: NextRequest) {
   if (!isAuthorizedInternalContainer(req)) {
@@ -67,8 +69,30 @@ export async function GET(req: NextRequest) {
   }
 
   const uploadId = (req.nextUrl.searchParams.get('uploadId') || '').trim();
+  if (!uploadId) {
+    return NextResponse.json({ error: 'Parameter uploadId diperlukan.' }, { status: 400 });
+  }
+
+  if (req.nextUrl.searchParams.get('singleFile') === '1') {
+    const single = await readTransitSingleFileStream(uploadId);
+    if (!single) {
+      return NextResponse.json({ error: 'Berkas transit tunggal tidak ditemukan.' }, { status: 404 });
+    }
+    const headers = new Headers({
+      'Content-Type': 'application/octet-stream',
+      'Cache-Control': 'private, no-store',
+    });
+    if (single.size > 0) {
+      headers.set('Content-Length', String(single.size));
+    }
+    return new Response(single.body as BodyInit, {
+      status: 200,
+      headers,
+    });
+  }
+
   const chunkIndex = Number(req.nextUrl.searchParams.get('chunkIndex'));
-  if (!uploadId || !Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= MAX_R2_UPLOAD_PARTS) {
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= MAX_R2_UPLOAD_PARTS) {
     return NextResponse.json({ error: 'Parameter uploadId atau chunkIndex tidak valid.' }, { status: 400 });
   }
 
@@ -105,6 +129,7 @@ export async function POST(req: NextRequest) {
     chunkSize?: number;
     totalChunks?: number;
     targetHosts?: string[];
+    contentSha256?: string;
   };
 
   try {
@@ -161,6 +186,7 @@ export async function POST(req: NextRequest) {
     chunkSize,
     totalChunks,
     targetHosts,
+    contentSha256: typeof body.contentSha256 === 'string' ? body.contentSha256 : null,
   });
 
   return NextResponse.json(
@@ -168,6 +194,8 @@ export async function POST(req: NextRequest) {
       uploadId: session.uploadId,
       chunkSize: session.chunkSize,
       totalChunks: session.totalChunks,
+      deduplicated: Boolean(session.deduplicated),
+      r2ObjectKey: session.r2ObjectKey || undefined,
       expiresAt: session.expiresAt,
     },
     { status: 201 }
@@ -201,17 +229,29 @@ export async function PUT(req: NextRequest) {
     return NextResponse.json({ error: 'Ukuran potongan berkas tidak valid.' }, { status: 413 });
   }
 
-  const updated = await storeTransitChunk(uploadId, chunkIndex, rawBytes);
-  if (!updated) {
-    return NextResponse.json({ error: 'Sesi unggahan tidak ditemukan atau sudah selesai.' }, { status: 404 });
-  }
+  const expectedChunkSha256 = (req.headers.get('x-chunk-sha256') || '').trim() || null;
 
-  return NextResponse.json({
-    ok: true,
-    uploadId: updated.uploadId,
-    uploadedChunks: updated.uploadedChunks,
-    totalChunks: updated.totalChunks,
-  });
+  try {
+    const updated = await storeTransitChunk(uploadId, chunkIndex, rawBytes, expectedChunkSha256);
+    if (!updated) {
+      return NextResponse.json({ error: 'Sesi unggahan tidak ditemukan atau sudah selesai.' }, { status: 404 });
+    }
+
+    return NextResponse.json({
+      ok: true,
+      uploadId: updated.uploadId,
+      uploadedChunks: updated.uploadedChunks,
+      totalChunks: updated.totalChunks,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('CHUNK_SHA256_MISMATCH:')) {
+      return NextResponse.json(
+        { error: `Verifikasi SHA-256 potongan #${chunkIndex + 1} gagal (data rusak saat transfer).` },
+        { status: 422 }
+      );
+    }
+    throw err;
+  }
 }
 
 export async function DELETE(req: NextRequest) {

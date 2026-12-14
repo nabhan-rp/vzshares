@@ -52,7 +52,11 @@ export interface R2BucketLike {
     value: ArrayBuffer | Uint8Array | ReadableStream<Uint8Array> | string,
     options?: { httpMetadata?: { contentType?: string } }
   ): Promise<unknown>;
-  get(key: string): Promise<R2ObjectBodyLike | null>;
+  head?(key: string): Promise<{ size?: number } | null>;
+  get(
+    key: string,
+    options?: { range?: { offset?: number; length?: number; suffix?: number } }
+  ): Promise<R2ObjectBodyLike | null>;
   delete(keys: string | string[]): Promise<void>;
   createMultipartUpload?(
     key: string,

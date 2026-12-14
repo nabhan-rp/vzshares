@@ -7,6 +7,7 @@ import {
   Check,
   Clock,
   Copy,
+  LayoutDashboard,
   Loader2,
   Lock,
   RefreshCw,
@@ -112,33 +113,42 @@ export function BundlesDashboard({
       <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h1 className="font-display text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl dark:text-white">
-            {t('Bundel Mirror & Cron Link-Checker', 'Share Bundles & Cron Link-Checker')}
+            {t('Direktori Publik & Cron Link-Checker', 'Public Directory & Cron Link-Checker')}
           </h1>
           <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400">
             {t(
-              'Pantau ketersediaan tautan di setiap bundel dan picu pemeriksaan kesehatan otomatis kapan saja.',
-              'Monitor mirror availability across every bundle and run live health checks on demand.'
+              'Hanya menampilkan bundel berstatus Publik. Tautan Stealth & Privat dikelola secara terpisah di Dashboard Pemilik.',
+              'Displays Public bundles only. Stealth & Private links are managed separately in the Owner Dashboard.'
             )}
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void handleRunBatchCron()}
-          disabled={runningCron}
-          className="inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-700 disabled:opacity-60 dark:hover:bg-blue-500"
-        >
-          {runningCron ? (
-            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-          ) : (
-            <RefreshCw className="h-4 w-4" aria-hidden="true" />
-          )}
-          <span>
-            {runningCron
-              ? t('Memeriksa Semua Mirror...', 'Checking All Mirrors...')
-              : t('Cek Kesehatan Sekarang', 'Run Health Check Now')}
-          </span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Link
+            href="/dashboard"
+            className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-100 whitespace-nowrap dark:border-[#2C3240] dark:bg-[#101319] dark:text-slate-100 dark:hover:bg-[#171B24]"
+          >
+            <LayoutDashboard className="h-4 w-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+            <span>{t('Dashboard Pemilik', 'Owner Dashboard')}</span>
+          </Link>
+          <button
+            type="button"
+            onClick={() => void handleRunBatchCron()}
+            disabled={runningCron}
+            className="inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap dark:hover:bg-blue-500"
+          >
+            {runningCron ? (
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <RefreshCw className="h-4 w-4" aria-hidden="true" />
+            )}
+            <span>
+              {runningCron
+                ? t('Memeriksa Semua Mirror...', 'Checking All Mirrors...')
+                : t('Cek Kesehatan Sekarang', 'Run Health Check Now')}
+            </span>
+          </button>
+        </div>
       </div>
 
       {/* Cron Link-Checker Summary Strip */}

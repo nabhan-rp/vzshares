@@ -15,7 +15,7 @@ import { Readable } from 'node:stream';
 
 const PORT = Number(process.env.PORT || 8080);
 const UPLOAD_TIMEOUT_MS = 75_000;
-const USER_AGENT = 'VZShares-FanoutContainer/2.0 (+https://shares.vz.gay)';
+const USER_AGENT = 'VZShares-FanoutContainer/2.1 (+https://shares.vz.gay)';
 
 function isAuthorized(req) {
   const allowInternalCf = process.env.ALLOW_CF_INTERNAL_CONTAINER !== '0';
@@ -59,6 +59,46 @@ function readJsonBody(req, maxBytes = 256 * 1024) {
     });
     req.on('error', reject);
   });
+}
+
+async function streamSingleFileToTempFile({ appUrl, uploadId, authHeaders }) {
+  const safeId = String(uploadId).replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 64) || randomUUID();
+  const tmpPath = path.join(os.tmpdir(), `vzs-single-${safeId}-${Date.now()}.bin`);
+  const hash = createHash('sha256');
+  const ws = fs.createWriteStream(tmpPath);
+  let totalBytes = 0;
+
+  try {
+    const url = `${appUrl.replace(/\/+$/, '')}/api/v1/uploads/transit?uploadId=${encodeURIComponent(uploadId)}&singleFile=1`;
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: authHeaders,
+      signal: AbortSignal.timeout(180_000),
+    });
+    if (!res.ok || !res.body) {
+      throw new Error(`Single-file R2 download failed (HTTP ${res.status})`);
+    }
+
+    const nodeStream = Readable.fromWeb(res.body);
+    for await (const chunk of nodeStream) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      hash.update(buf);
+      totalBytes += buf.byteLength;
+      if (!ws.write(buf)) {
+        await new Promise((r) => ws.once('drain', r));
+      }
+    }
+
+    await new Promise((resolve, reject) => {
+      ws.end((err) => (err ? reject(err) : resolve()));
+    });
+
+    return { tmpPath, sha256: hash.digest('hex'), fileSizeBytes: totalBytes };
+  } catch (err) {
+    ws.destroy();
+    await fsp.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
 }
 
 async function streamChunksToTempFile({ appUrl, uploadId, totalChunks, authHeaders }) {
@@ -577,8 +617,8 @@ const server = http.createServer(async (req, res) => {
       JSON.stringify({
         ok: true,
         worker: 'vzshares-fanout-container',
-        version: '2.0',
-        capabilities: ['disk_streaming_fanout'],
+        version: '2.1',
+        capabilities: ['disk_streaming_fanout', 'single_file_r2_stream', 'sha256_diff_verification'],
         authMode: process.env.ALLOW_CF_INTERNAL_CONTAINER === '0' ? 'bearer_strict' : 'cf_internal_or_bearer',
       })
     );
@@ -601,11 +641,14 @@ const server = http.createServer(async (req, res) => {
         fileName = 'berkas.bin',
         mimeType = 'application/octet-stream',
         totalChunks = 0,
+        singleFileMode = false,
+        expectedSha256 = '',
         hostIds = [],
         userApiKeys = {},
       } = body;
 
-      if (!uploadId || !appUrl || !Number.isInteger(totalChunks) || totalChunks <= 0 || !Array.isArray(hostIds) || hostIds.length === 0) {
+      const hasValidChunks = Number.isInteger(totalChunks) && totalChunks > 0;
+      if (!uploadId || !appUrl || !Array.isArray(hostIds) || hostIds.length === 0 || (!singleFileMode && !hasValidChunks)) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'Invalid /fanout parameters.' }));
         return;
@@ -621,13 +664,53 @@ const server = http.createServer(async (req, res) => {
         authHeaders['X-VZ-Internal-Secret'] = req.headers['x-vz-internal-secret'];
       }
 
-      const assembled = await streamChunksToTempFile({
-        appUrl,
-        uploadId,
-        totalChunks,
-        authHeaders,
-      });
+      let assembled;
+      let sourceMode = 'chunks';
+      if (singleFileMode) {
+        try {
+          assembled = await streamSingleFileToTempFile({
+            appUrl,
+            uploadId,
+            authHeaders,
+          });
+          sourceMode = 'single_file';
+        } catch (singleErr) {
+          if (!hasValidChunks) {
+            throw singleErr;
+          }
+          assembled = await streamChunksToTempFile({
+            appUrl,
+            uploadId,
+            totalChunks,
+            authHeaders,
+          });
+          sourceMode = 'chunks_fallback';
+        }
+      } else {
+        assembled = await streamChunksToTempFile({
+          appUrl,
+          uploadId,
+          totalChunks,
+          authHeaders,
+        });
+      }
       tmpPath = assembled.tmpPath;
+
+      const cleanExpectedSha = typeof expectedSha256 === 'string' ? expectedSha256.trim().toLowerCase() : '';
+      let shaVerified = false;
+      if (/^[a-f0-9]{64}$/.test(cleanExpectedSha)) {
+        if (assembled.sha256 !== cleanExpectedSha) {
+          res.writeHead(422, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              error: `Verifikasi diff SHA-256 container gagal (expected ${cleanExpectedSha.slice(0, 12)}..., got ${assembled.sha256.slice(0, 12)}...).`,
+            })
+          );
+          return;
+        }
+        shaVerified = true;
+      }
 
       // File-backed Blob (Node 22 native): streams from /tmp without loading large files into RAM!
       const fileBlob = await fs.openAsBlob(tmpPath, { type: mimeType || 'application/octet-stream' });
@@ -661,6 +744,8 @@ const server = http.createServer(async (req, res) => {
         JSON.stringify({
           ok: true,
           sha256: assembled.sha256,
+          shaVerified,
+          sourceMode,
           fileSizeBytes: assembled.fileSizeBytes,
           outcomes,
         })
@@ -682,11 +767,11 @@ const server = http.createServer(async (req, res) => {
   }
 
   res.writeHead(200, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ ok: true, ready: true, version: '2.0' }));
+  res.end(JSON.stringify({ ok: true, ready: true, version: '2.1' }));
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`VZ Shares fan-out container v2.0 listening on :${PORT}`);
+  console.log(`VZ Shares fan-out container v2.1 listening on :${PORT}`);
 });
 EOF
 

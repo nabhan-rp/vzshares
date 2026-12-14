@@ -1,6 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticateBearerToken, getDecryptedHostKeysForUser } from '@/lib/account-vault';
+import {
+  normalizeAllowedEmails,
+  type ShareAccessMode,
+  type SharePrivacyPreset,
+  type ShareVisibility,
+} from '@/lib/access-policy';
 import { HOST_MAP } from '@/lib/hosts-registry';
 import { fanoutUploadToMirrors, probeBundleMirrors } from '@/lib/mirror-connectors';
 import { validateSafePublicUrl, type MirrorEntry } from '@/lib/shares-core';
@@ -15,6 +21,28 @@ import {
   wrapVzFileAsZip,
 } from '@/lib/vz-package-guard';
 import { verifyVzPackageWithServiceBinding } from '@/lib/vz-service-bridge';
+
+function parsePrivacyPreset(raw: unknown): SharePrivacyPreset | undefined {
+  if (
+    raw === 'public_unlocked' ||
+    raw === 'public_locked' ||
+    raw === 'stealth_unlocked' ||
+    raw === 'stealth_locked'
+  ) {
+    return raw;
+  }
+  return undefined;
+}
+
+function parseVisibility(raw: unknown): ShareVisibility | undefined {
+  if (raw === 'public' || raw === 'stealth' || raw === 'private') return raw;
+  return undefined;
+}
+
+function parseAccessMode(raw: unknown): ShareAccessMode | undefined {
+  if (raw === 'open' || raw === 'pin' || raw === 'sso_only' || raw === 'allowlist') return raw;
+  return undefined;
+}
 
 export async function GET(req: NextRequest) {
   const mineOnly = req.nextUrl.searchParams.get('mine') === 'true';
@@ -53,9 +81,27 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'Pilih berkas yang valid untuk diunggah.' }, { status: 400 });
       }
 
+      const customSlug = String(form.get('slug') || '').trim().slice(0, 64) || undefined;
       const title = String(form.get('title') || file.name).trim().slice(0, 120);
       const notes = String(form.get('notes') || '').trim().slice(0, 500);
       const password = String(form.get('password') || '').trim().slice(0, 80);
+      const privacyPreset = parsePrivacyPreset(form.get('privacyPreset'));
+      const visibility = parseVisibility(form.get('visibility'));
+      const accessMode = parseAccessMode(form.get('accessMode'));
+      const allowedEmailsRaw = String(form.get('allowedEmails') || '');
+      const allowedEmails = normalizeAllowedEmails(allowedEmailsRaw);
+      const requireKey = String(form.get('requireKey') || '').toLowerCase() === 'true';
+
+      if (
+        (privacyPreset === 'public_locked' || privacyPreset === 'stealth_locked') &&
+        !password
+      ) {
+        return NextResponse.json(
+          { error: 'Mode privasi terkunci (PIN) mewajibkan kata sandi/PIN.' },
+          { status: 400 }
+        );
+      }
+
       const expiresRaw = Number(form.get('expiresInDays') || 0);
       const expiresInDays = Number.isFinite(expiresRaw) && expiresRaw > 0 ? Math.min(365, expiresRaw) : null;
       const hostsRaw = String(form.get('hosts') || 'vzfiles,catbox,litterbox,tmpfiles,uguu');
@@ -170,19 +216,33 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const bundle = await createBundleAsync({
-        title,
-        fileName: effectiveFileName,
-        fileSizeBytes: fileBuffer.length,
-        mimeType: effectiveMimeType,
-        sha256,
-        expiresInDays,
-        ownerSub,
-        ownerLabel,
-        password: password || undefined,
-        notes: notes || undefined,
-        mirrors: successfulMirrors,
-      });
+      let bundle;
+      try {
+        bundle = await createBundleAsync({
+          slug: customSlug,
+          title,
+          fileName: effectiveFileName,
+          fileSizeBytes: fileBuffer.length,
+          mimeType: effectiveMimeType,
+          sha256,
+          expiresInDays,
+          ownerSub,
+          ownerLabel,
+          password: password || undefined,
+          privacyPreset,
+          visibility,
+          accessMode,
+          allowedEmails,
+          requireKey,
+          notes: notes || undefined,
+          mirrors: successfulMirrors,
+        });
+      } catch (slugErr) {
+        return NextResponse.json(
+          { error: slugErr instanceof Error ? slugErr.message : 'Slug kustom tidak tersedia.' },
+          { status: 409 }
+        );
+      }
 
       return NextResponse.json(
         {
@@ -209,11 +269,18 @@ export async function POST(req: NextRequest) {
 
   // Mode 2: JSON Multi-Mirror URL Bundle Creation
   let body: {
+    slug?: string;
     title?: string;
     fileName?: string;
     fileSizeBytes?: number;
     mimeType?: string;
+    sha256?: string;
     password?: string;
+    privacyPreset?: SharePrivacyPreset;
+    visibility?: ShareVisibility;
+    accessMode?: ShareAccessMode;
+    allowedEmails?: string[] | string;
+    requireKey?: boolean;
     notes?: string;
     expiresInDays?: number | null;
     verifyNow?: boolean;
@@ -231,6 +298,21 @@ export async function POST(req: NextRequest) {
   }
   if (body.mirrors.length > 50) {
     return NextResponse.json({ error: 'Maksimal 50 mirror per bundel.' }, { status: 400 });
+  }
+
+  const privacyPreset = parsePrivacyPreset(body.privacyPreset);
+  const visibility = parseVisibility(body.visibility);
+  const accessMode = parseAccessMode(body.accessMode);
+  const trimmedPassword = (body.password || '').trim().slice(0, 80);
+
+  if (
+    (privacyPreset === 'public_locked' || privacyPreset === 'stealth_locked') &&
+    !trimmedPassword
+  ) {
+    return NextResponse.json(
+      { error: 'Mode privasi terkunci (PIN) mewajibkan kata sandi/PIN.' },
+      { status: 400 }
+    );
   }
 
   const mirrorEntries: MirrorEntry[] = [];
@@ -266,18 +348,33 @@ export async function POST(req: NextRequest) {
   const fileName = (body.fileName || '').trim() || 'berkas-mirror.bin';
   const title = (body.title || '').trim() || fileName;
 
-  const bundle = await createBundleAsync({
-    title: title.slice(0, 120),
-    fileName: fileName.slice(0, 180),
-    fileSizeBytes: Number(body.fileSizeBytes) || 0,
-    mimeType: body.mimeType || 'application/octet-stream',
-    expiresInDays: body.expiresInDays ?? null,
-    ownerSub,
-    ownerLabel,
-    password: body.password,
-    notes: body.notes,
-    mirrors: checkedMirrors,
-  });
+  let bundle;
+  try {
+    bundle = await createBundleAsync({
+      slug: typeof body.slug === 'string' && body.slug.trim() ? body.slug.trim().slice(0, 64) : undefined,
+      title: title.slice(0, 120),
+      fileName: fileName.slice(0, 180),
+      fileSizeBytes: Number(body.fileSizeBytes) || 0,
+      mimeType: body.mimeType || 'application/octet-stream',
+      sha256: typeof body.sha256 === 'string' && body.sha256.trim() ? body.sha256.trim() : undefined,
+      expiresInDays: body.expiresInDays ?? null,
+      ownerSub,
+      ownerLabel,
+      password: trimmedPassword || undefined,
+      privacyPreset,
+      visibility,
+      accessMode,
+      allowedEmails: normalizeAllowedEmails(body.allowedEmails),
+      requireKey: Boolean(body.requireKey),
+      notes: body.notes,
+      mirrors: checkedMirrors,
+    });
+  } catch (slugErr) {
+    return NextResponse.json(
+      { error: slugErr instanceof Error ? slugErr.message : 'Slug kustom tidak tersedia.' },
+      { status: 409 }
+    );
+  }
 
   return NextResponse.json({ bundle }, { status: 201 });
 }

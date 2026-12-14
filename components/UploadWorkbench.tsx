@@ -8,11 +8,16 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ClipboardPaste,
   Copy,
   Download,
+  EyeOff,
   FileUp,
   Globe,
+  KeyRound,
+  LayoutDashboard,
   Link2,
   Loader2,
   Lock,
@@ -25,7 +30,17 @@ import {
   Upload,
   X,
   XCircle,
+  Zap,
 } from 'lucide-react';
+import {
+  normalizeAllowedEmails,
+  type ShareAccessMode,
+  type SharePrivacyPreset,
+} from '@/lib/access-policy';
+import {
+  computeFileSha256Streaming,
+  sha256HexOfBuffer,
+} from '@/lib/browser-sha256';
 import { uploadDirectFromBrowser } from '@/lib/direct-browser-upload';
 import {
   HOST_MAP,
@@ -137,11 +152,17 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
   const [manualSizeMB, setManualSizeMB] = useState('');
   const [verifyBeforeSave, setVerifyBeforeSave] = useState(true);
 
-  // Shared bundle options
+  // Shared bundle options & VZ RTC-style privacy controls
   const [title, setTitle] = useState('');
+  const [privacyPreset, setPrivacyPreset] = useState<SharePrivacyPreset>('public_unlocked');
   const [password, setPassword] = useState('');
   const [expiresInDays, setExpiresInDays] = useState<string>('30');
   const [notes, setNotes] = useState('');
+  const [customSlug, setCustomSlug] = useState('');
+  const [accessMode, setAccessMode] = useState<'open' | 'sso_only' | 'allowlist'>('open');
+  const [allowedEmailsText, setAllowedEmailsText] = useState('');
+  const [requireKey, setRequireKey] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   // Execution & result state
   const [submitting, setSubmitting] = useState(false);
@@ -254,6 +275,43 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
       .filter((h): h is MirrorHost => Boolean(h && h.liveConnector));
     return [...base, ...extras];
   }, [selectedHostIds]);
+
+  const isLockedPreset =
+    privacyPreset === 'public_locked' || privacyPreset === 'stealth_locked';
+
+  const normalizedAllowedEmails = useMemo(
+    () => normalizeAllowedEmails(allowedEmailsText),
+    [allowedEmailsText]
+  );
+
+  const effectiveAccessMode: ShareAccessMode = useMemo(() => {
+    if (accessMode === 'allowlist') return 'allowlist';
+    if (accessMode === 'sso_only') return 'sso_only';
+    return isLockedPreset || Boolean(password.trim()) ? 'pin' : 'open';
+  }, [accessMode, isLockedPreset, password]);
+
+  const directCorsSelectedCount = useMemo(
+    () => selectedHostIds.filter((id) => Boolean(HOST_MAP[id]?.directBrowserCors)).length,
+    [selectedHostIds]
+  );
+
+  const prependPublicBundleIfVisible = (created: PublicShareBundle) => {
+    if ((created.visibility ?? 'public') === 'public') {
+      setBundles((prev) => [created, ...prev.filter((b) => b.slug !== created.slug)]);
+    }
+  };
+
+  const resetSharedPrivacyFields = () => {
+    setTitle('');
+    setPassword('');
+    setNotes('');
+    setCustomSlug('');
+    setAllowedEmailsText('');
+    setRequireKey(false);
+    setAccessMode('open');
+    setPrivacyPreset('public_unlocked');
+    setAdvancedOpen(false);
+  };
 
   const handleSelectProfile = (profileId: string) => {
     const profile = UPLOAD_PROFILES.find((p) => p.id === profileId);
@@ -763,8 +821,17 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
 
     setUploadStageText(
       t(
-        `Menyiapkan transit bertahap untuk ${targetNamesPreview}...`,
-        `Preparing chunked transit for ${targetNamesPreview}...`
+        `Menghitung sidik jari SHA-256 berkas untuk deduplikasi 1-berkas R2...`,
+        `Computing SHA-256 fingerprint for single-file R2 deduplication...`
+      )
+    );
+
+    const contentSha256 = await computeFileSha256Streaming(params.file, undefined, params.signal);
+
+    setUploadStageText(
+      t(
+        `Menyiapkan transit 1-berkas R2 untuk ${targetNamesPreview}...`,
+        `Preparing single-file R2 transit for ${targetNamesPreview}...`
       )
     );
 
@@ -779,6 +846,7 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
         chunkSize: params.chunkSize,
         totalChunks,
         targetHosts: params.hostIds,
+        contentSha256,
       }),
     });
 
@@ -796,6 +864,7 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
       uploadId?: string;
       chunkSize?: number;
       totalChunks?: number;
+      deduplicated?: boolean;
       error?: string;
     }>(initText) ?? {};
     if (!initRes.ok || !initData.uploadId) {
@@ -813,6 +882,7 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
     const uploadId = initData.uploadId;
     const effectiveChunkSize = initData.chunkSize || params.chunkSize;
     const effectiveTotal = initData.totalChunks || totalChunks;
+    const isDeduplicated = Boolean(initData.deduplicated);
     activeTransitUploadIdRef.current = uploadId;
 
     const transitStartedAt = Date.now();
@@ -824,117 +894,133 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
     updateHostTelemetry(params.hostIds, (h) => ({
       ...h,
       route: 'r2_multipart_transit',
-      status: 'uploading',
+      status: isDeduplicated ? 'distributing' : 'uploading',
       startedAtMs: transitStartedAt,
       totalParts: effectiveTotal,
-      partIndex: 1,
+      partIndex: isDeduplicated ? effectiveTotal : 1,
+      loadedBytes: isDeduplicated ? params.file.size : 0,
+      remainingBytes: isDeduplicated ? 0 : params.file.size,
+      percent: isDeduplicated ? 95 : 0,
     }));
 
     try {
-      for (let i = 0; i < effectiveTotal; i += 1) {
-        if (params.signal.aborted) {
-          throw new DOMException('Unggahan dibatalkan.', 'AbortError');
-        }
-        const start = i * effectiveChunkSize;
-        const slice = params.file.slice(start, Math.min(params.file.size, start + effectiveChunkSize));
-
+      if (isDeduplicated) {
         setUploadStageText(
           t(
-            `Mengunggah bagian ${i + 1}/${effectiveTotal} untuk ${targetNamesPreview}...`,
-            `Uploading part ${i + 1}/${effectiveTotal} for ${targetNamesPreview}...`
+            `Deduplikasi SHA-256 cocok — memakai 1 berkas R2 tanpa unggah ulang...`,
+            `SHA-256 deduplication hit — reusing single R2 file without re-uploading...`
           )
         );
-
-        // 1 automatic retry per chunk to tolerate transient network hiccups
-        let putOk = false;
-        for (let attempt = 0; attempt < 2; attempt += 1) {
-          const putRes = await sendBrowserUploadXhr({
-            method: 'PUT',
-            url: `/api/v1/uploads/transit?uploadId=${encodeURIComponent(uploadId)}&chunkIndex=${i}`,
-            headers: { 'Content-Type': 'application/octet-stream' },
-            body: slice,
-            signal: params.signal,
-            onProgress: (chunkLoaded) => {
-              const now = Date.now();
-              const loadedBytes = Math.min(params.file.size, completedBytes + chunkLoaded);
-              const deltaMs = now - lastSampleAt;
-              const deltaBytes = loadedBytes - lastSampleBytes;
-              const stats = computeSpeedAndEta({
-                loadedBytes,
-                totalBytes: params.file.size,
-                elapsedMs: now - transitStartedAt,
-                deltaBytes: deltaMs >= 180 ? deltaBytes : undefined,
-                deltaMs: deltaMs >= 180 ? deltaMs : undefined,
-                previousBps: smoothedBps,
-              });
-              if (deltaMs >= 180) {
-                lastSampleAt = now;
-                lastSampleBytes = loadedBytes;
-                smoothedBps = stats.bytesPerSecond;
-              }
-              updateHostTelemetry(params.hostIds, (h) => ({
-                ...h,
-                status: 'uploading',
-                loadedBytes: stats.loadedBytes,
-                totalBytes: stats.totalBytes,
-                remainingBytes: stats.remainingBytes,
-                percent: Math.min(95, stats.percent),
-                bytesPerSecond: stats.bytesPerSecond,
-                etaSeconds: stats.etaSeconds,
-                partIndex: i + 1,
-                totalParts: effectiveTotal,
-              }));
-            },
-          });
-          if (putRes.ok) {
-            putOk = true;
-            break;
+      } else {
+        for (let i = 0; i < effectiveTotal; i += 1) {
+          if (params.signal.aborted) {
+            throw new DOMException('Unggahan dibatalkan.', 'AbortError');
           }
-          if (putRes.status >= 400 && putRes.status < 500) break;
-        }
+          const start = i * effectiveChunkSize;
+          const slice = params.file.slice(start, Math.min(params.file.size, start + effectiveChunkSize));
+          const chunkSha256 = await sha256HexOfBuffer(await slice.arrayBuffer());
 
-        if (!putOk) {
-          await fetch(`/api/v1/uploads/transit?uploadId=${encodeURIComponent(uploadId)}`, {
-            method: 'DELETE',
-          }).catch(() => {});
+          setUploadStageText(
+            t(
+              `Mengunggah bagian ${i + 1}/${effectiveTotal} (terverifikasi SHA-256) untuk ${targetNamesPreview}...`,
+              `Uploading part ${i + 1}/${effectiveTotal} (SHA-256 verified) for ${targetNamesPreview}...`
+            )
+          );
+
+          // 1 automatic retry per chunk to tolerate transient network hiccups
+          let putOk = false;
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            const putRes = await sendBrowserUploadXhr({
+              method: 'PUT',
+              url: `/api/v1/uploads/transit?uploadId=${encodeURIComponent(uploadId)}&chunkIndex=${i}`,
+              headers: {
+                'Content-Type': 'application/octet-stream',
+                'X-Chunk-Sha256': chunkSha256,
+              },
+              body: slice,
+              signal: params.signal,
+              onProgress: (chunkLoaded) => {
+                const now = Date.now();
+                const loadedBytes = Math.min(params.file.size, completedBytes + chunkLoaded);
+                const deltaMs = now - lastSampleAt;
+                const deltaBytes = loadedBytes - lastSampleBytes;
+                const stats = computeSpeedAndEta({
+                  loadedBytes,
+                  totalBytes: params.file.size,
+                  elapsedMs: now - transitStartedAt,
+                  deltaBytes: deltaMs >= 180 ? deltaBytes : undefined,
+                  deltaMs: deltaMs >= 180 ? deltaMs : undefined,
+                  previousBps: smoothedBps,
+                });
+                if (deltaMs >= 180) {
+                  lastSampleAt = now;
+                  lastSampleBytes = loadedBytes;
+                  smoothedBps = stats.bytesPerSecond;
+                }
+                updateHostTelemetry(params.hostIds, (h) => ({
+                  ...h,
+                  status: 'uploading',
+                  loadedBytes: stats.loadedBytes,
+                  totalBytes: stats.totalBytes,
+                  remainingBytes: stats.remainingBytes,
+                  percent: Math.min(95, stats.percent),
+                  bytesPerSecond: stats.bytesPerSecond,
+                  etaSeconds: stats.etaSeconds,
+                  partIndex: i + 1,
+                  totalParts: effectiveTotal,
+                }));
+              },
+            });
+            if (putRes.ok) {
+              putOk = true;
+              break;
+            }
+            if (putRes.status >= 400 && putRes.status < 500) break;
+          }
+
+          if (!putOk) {
+            await fetch(`/api/v1/uploads/transit?uploadId=${encodeURIComponent(uploadId)}`, {
+              method: 'DELETE',
+            }).catch(() => {});
+            updateHostTelemetry(params.hostIds, (h) => ({
+              ...h,
+              status: 'failed',
+              error: t(
+                `Gagal pada bagian ${i + 1}/${effectiveTotal}`,
+                `Failed on part ${i + 1}/${effectiveTotal}`
+              ),
+            }));
+            return {
+              outcomes: [],
+              error: t(
+                `Gagal mengunggah bagian ${i + 1} dari ${effectiveTotal}.`,
+                `Failed while uploading part ${i + 1} of ${effectiveTotal}.`
+              ),
+            };
+          }
+
+          completedBytes = Math.min(params.file.size, completedBytes + slice.size);
+          const now = Date.now();
+          const stats = computeSpeedAndEta({
+            loadedBytes: completedBytes,
+            totalBytes: params.file.size,
+            elapsedMs: now - transitStartedAt,
+            previousBps: smoothedBps,
+          });
+          smoothedBps = stats.bytesPerSecond;
           updateHostTelemetry(params.hostIds, (h) => ({
             ...h,
-            status: 'failed',
-            error: t(
-              `Gagal pada bagian ${i + 1}/${effectiveTotal}`,
-              `Failed on part ${i + 1}/${effectiveTotal}`
-            ),
+            status: 'uploading',
+            loadedBytes: stats.loadedBytes,
+            totalBytes: stats.totalBytes,
+            remainingBytes: stats.remainingBytes,
+            percent: Math.min(95, stats.percent),
+            bytesPerSecond: stats.bytesPerSecond,
+            etaSeconds: stats.etaSeconds,
+            partIndex: i + 1,
+            totalParts: effectiveTotal,
           }));
-          return {
-            outcomes: [],
-            error: t(
-              `Gagal mengunggah bagian ${i + 1} dari ${effectiveTotal}.`,
-              `Failed while uploading part ${i + 1} of ${effectiveTotal}.`
-            ),
-          };
         }
-
-        completedBytes = Math.min(params.file.size, completedBytes + slice.size);
-        const now = Date.now();
-        const stats = computeSpeedAndEta({
-          loadedBytes: completedBytes,
-          totalBytes: params.file.size,
-          elapsedMs: now - transitStartedAt,
-          previousBps: smoothedBps,
-        });
-        smoothedBps = stats.bytesPerSecond;
-        updateHostTelemetry(params.hostIds, (h) => ({
-          ...h,
-          status: 'uploading',
-          loadedBytes: stats.loadedBytes,
-          totalBytes: stats.totalBytes,
-          remainingBytes: stats.remainingBytes,
-          percent: Math.min(95, stats.percent),
-          bytesPerSecond: stats.bytesPerSecond,
-          etaSeconds: stats.etaSeconds,
-          partIndex: i + 1,
-          totalParts: effectiveTotal,
-        }));
       }
 
       setUploadStageText(
@@ -959,8 +1045,13 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
         signal: params.signal,
         body: JSON.stringify({
           uploadId,
+          slug: customSlug.trim() || undefined,
           title: title.trim() || params.file.name,
           password: password.trim() || undefined,
+          privacyPreset,
+          accessMode: effectiveAccessMode,
+          allowedEmails: accessMode === 'allowlist' ? normalizedAllowedEmails : undefined,
+          requireKey,
           expiresInDays: expiresInDays !== '0' ? Number(expiresInDays) : null,
           notes: notes.trim() || undefined,
           apiKeys: Object.keys(savedApiKeys).length > 0 ? savedApiKeys : undefined,
@@ -1029,6 +1120,26 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
     e.preventDefault();
     setErrorMsg(null);
     setUploadOutcomes(null);
+
+    if (isLockedPreset && !password.trim()) {
+      setErrorMsg(
+        t(
+          'Mode privasi terkunci PIN wajib mengisi PIN / sandi terlebih dahulu.',
+          'PIN-locked privacy mode requires entering a PIN or passphrase.'
+        )
+      );
+      return;
+    }
+
+    if (accessMode === 'allowlist' && normalizedAllowedEmails.length === 0) {
+      setErrorMsg(
+        t(
+          'Mode Allowlist Email membutuhkan minimal satu alamat email yang valid.',
+          'Email allowlist mode requires at least one valid email address.'
+        )
+      );
+      return;
+    }
 
     if (mode === 'file') {
       if (!selectedFile) {
@@ -1274,6 +1385,13 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
             form.append('file', fileToUpload);
             form.append('title', title.trim() || fileToUpload.name);
             form.append('hosts', remainingRelayHosts.join(','));
+            if (customSlug.trim()) form.append('slug', customSlug.trim());
+            form.append('privacyPreset', privacyPreset);
+            form.append('accessMode', effectiveAccessMode);
+            if (accessMode === 'allowlist' && normalizedAllowedEmails.length > 0) {
+              form.append('allowedEmails', JSON.stringify(normalizedAllowedEmails));
+            }
+            if (requireKey) form.append('requireKey', 'true');
             if (password.trim()) form.append('password', password.trim());
             if (expiresInDays !== '0') form.append('expiresInDays', expiresInDays);
             if (notes.trim()) form.append('notes', notes.trim());
@@ -1452,11 +1570,16 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
             headers: { 'Content-Type': 'application/json' },
             signal: controller.signal,
             body: JSON.stringify({
+              slug: customSlug.trim() || undefined,
               title: title.trim() || fileToUpload.name,
               fileName: fileToUpload.name,
               fileSizeBytes: fileToUpload.size,
               mimeType: fileToUpload.type || 'application/octet-stream',
               password: password.trim() || undefined,
+              privacyPreset,
+              accessMode: effectiveAccessMode,
+              allowedEmails: accessMode === 'allowlist' ? normalizedAllowedEmails : undefined,
+              requireKey,
               expiresInDays: expiresInDays !== '0' ? Number(expiresInDays) : null,
               notes: notes.trim() || undefined,
               verifyNow: false,
@@ -1486,13 +1609,11 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
 
         setUploadOutcomes(collectedOutcomes);
         setCreatedBundle(finalBundle);
-        setBundles((prev) => [finalBundle!, ...prev.filter((b) => b.slug !== finalBundle!.slug)]);
+        prependPublicBundleIfVisible(finalBundle);
         setSelectedFile(null);
         setVzInspection(null);
         setWrapVzZipManualOverride(null);
-        setTitle('');
-        setPassword('');
-        setNotes('');
+        resetSharedPrivacyFields();
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
           setErrorMsg(t('Unggahan dibatalkan oleh pengguna.', 'Upload cancelled by user.'));
@@ -1611,8 +1732,13 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
             wrapVzZip: wrapVzAsZip,
             includeSourceUrl: vzLinkIncludeSource,
             hostIds: selectedHostIds,
+            slug: customSlug.trim() || undefined,
             title: title.trim() || undefined,
             password: password.trim() || undefined,
+            privacyPreset,
+            accessMode: effectiveAccessMode,
+            allowedEmails: accessMode === 'allowlist' ? normalizedAllowedEmails : undefined,
+            requireKey,
             expiresInDays: expiresInDays !== '0' ? Number(expiresInDays) : null,
             notes: notes.trim() || undefined,
             apiKeys: Object.keys(savedApiKeys).length > 0 ? savedApiKeys : undefined,
@@ -1638,15 +1764,13 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
         }
 
         setCreatedBundle(data.bundle);
-        setBundles((prev) => [data.bundle!, ...prev.filter((b) => b.slug !== data.bundle!.slug)]);
+        prependPublicBundleIfVisible(data.bundle);
         setVzLinkUrl('');
         setVzLinkInspection(null);
         setVzLinkMeta(null);
         setVzLinkInspectError(null);
         setWrapVzZipManualOverride(null);
-        setTitle('');
-        setPassword('');
-        setNotes('');
+        resetSharedPrivacyFields();
       } catch {
         setErrorMsg(
           t(
@@ -1682,10 +1806,15 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            slug: customSlug.trim() || undefined,
             title: title.trim() || manualFileName.trim() || 'Bundel Multi-Mirror',
             fileName: manualFileName.trim() || title.trim() || 'berkas-mirror.zip',
             fileSizeBytes: sizeBytes,
             password: password.trim() || undefined,
+            privacyPreset,
+            accessMode: effectiveAccessMode,
+            allowedEmails: accessMode === 'allowlist' ? normalizedAllowedEmails : undefined,
+            requireKey,
             expiresInDays: expiresInDays !== '0' ? Number(expiresInDays) : null,
             notes: notes.trim() || undefined,
             verifyNow: verifyBeforeSave,
@@ -1700,12 +1829,10 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
         }
 
         setCreatedBundle(data.bundle);
-        setBundles((prev) => [data.bundle!, ...prev.filter((b) => b.slug !== data.bundle!.slug)]);
-        setTitle('');
+        prependPublicBundleIfVisible(data.bundle);
         setManualFileName('');
         setManualSizeMB('');
-        setPassword('');
-        setNotes('');
+        resetSharedPrivacyFields();
         setManualRows([
           { id: 'r1', url: '' },
           { id: 'r2', url: '' },
@@ -2212,6 +2339,11 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
                     {quickGridHosts.map((host) => {
                       const checked = selectedHostIds.includes(host.id);
                       const atLimit = !checked && selectedHostIds.length >= MAX_PARALLEL_SELECT;
+                      const compactSizeLabel =
+                        host.maxSizeLabel.toLowerCase().includes('tanpa batas') ||
+                        host.maxSizeLabel.toLowerCase().includes('unlimited')
+                          ? '∞'
+                          : host.maxSizeLabel;
                       return (
                         <label
                           key={host.id}
@@ -2233,12 +2365,69 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
                             />
                             <span className="truncate font-medium">{host.name}</span>
                           </span>
-                          <span className="shrink-0 font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
-                            {host.maxSizeLabel}
+                          <span className="flex shrink-0 items-center gap-1.5">
+                            {host.directBrowserCors && (
+                              <span
+                                title={t(
+                                  'Unggah langsung dari browser tanpa transit R2',
+                                  'Direct browser upload with zero R2 transit'
+                                )}
+                                className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 dark:text-emerald-300"
+                              >
+                                0-R2
+                              </span>
+                            )}
+                            <span className="font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                              {compactSizeLabel}
+                            </span>
                           </span>
                         </label>
                       );
                     })}
+                  </div>
+
+                  {/* Live 3-Flow Routing Strip */}
+                  <div
+                    data-testid="upload-flow-indicator"
+                    className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/80 px-3 py-2 text-xs dark:border-[#232732] dark:bg-[#0B0E14]/80"
+                  >
+                    <div className="flex flex-wrap items-center gap-2 text-slate-700 dark:text-slate-300">
+                      <Zap
+                        className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400"
+                        aria-hidden="true"
+                      />
+                      <span className="font-semibold text-slate-900 dark:text-white">
+                        {executionPlan.strategy === 'direct_browser'
+                          ? t('Alur 1: Langsung Browser · 0 R2', 'Flow 1: Direct Browser · 0 R2')
+                          : executionPlan.strategy === 'direct_server'
+                            ? t(
+                                'Alur 2: Passthrough Worker ≤ 10 MB · 0 R2',
+                                'Flow 2: Direct Worker ≤ 10 MB · 0 R2'
+                              )
+                            : executionPlan.strategy === 'hybrid_split'
+                              ? t(
+                                  'Alur 3: Hybrid (Browser 0-R2 + 1-Berkas R2 SHA-256)',
+                                  'Flow 3: Hybrid (Browser 0-R2 + 1-File R2 SHA-256)'
+                                )
+                              : t(
+                                  'Alur 3: Transit 1-Berkas R2 (Deduplikasi SHA-256)',
+                                  'Flow 3: 1-File R2 Transit (SHA-256 Dedup)'
+                                )}
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                        · {directCorsSelectedCount}/{selectedHostIds.length}{' '}
+                        {t('mirror tanpa R2', 'zero-R2 mirrors')}
+                      </span>
+                    </div>
+                    {activeProfileId !== 'berkas-besar' && (
+                      <button
+                        type="button"
+                        onClick={() => handleSelectProfile('berkas-besar')}
+                        className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 whitespace-nowrap transition-colors hover:bg-emerald-100 dark:border-emerald-800/60 dark:bg-emerald-950/40 dark:text-emerald-300 dark:hover:bg-emerald-950/70"
+                      >
+                        <span>{t('Pakai 5 Mirror Tanpa R2', 'Use 5 Zero-R2 Mirrors')}</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               </>
@@ -2348,52 +2537,278 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
               </div>
             )}
 
-            {/* Shared Metadata & Link Protection */}
-            <div className="grid grid-cols-1 gap-3 border-t border-slate-200 pt-4 sm:grid-cols-3 dark:border-[#232732]">
+            {/* Privacy Mode Selector (4 Explicit Presets) + Shared Metadata & VZ RTC Controls */}
+            <div className="space-y-4 border-t border-slate-200 pt-4 dark:border-[#232732]">
               <div>
-                <label htmlFor="bundle-title" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  {t('Judul Bundel', 'Bundle Title')}
-                </label>
-                <input
-                  id="bundle-title"
-                  type="text"
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  placeholder={t('Opsional — otomatis dari nama berkas', 'Optional — defaults to filename')}
-                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-[#2C3240] dark:bg-[#0B0E14] dark:text-slate-100"
-                />
-              </div>
-              <div>
-                <label htmlFor="bundle-password" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  <span className="inline-flex items-center gap-1">
-                    <Lock className="h-3 w-3" aria-hidden="true" />
-                    {t('Proteksi Sandi (Opsional)', 'Password Lock (Optional)')}
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    {t('Mode Privasi & Direktori Tautan', 'Link Privacy & Directory Mode')}
                   </span>
-                </label>
-                <input
-                  id="bundle-password"
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder={t('Kosongkan untuk akses publik', 'Leave blank for public access')}
-                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-[#2C3240] dark:bg-[#0B0E14] dark:text-slate-100"
-                />
-              </div>
-              <div>
-                <label htmlFor="bundle-expiry" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  {t('Masa Aktif Bundel', 'Bundle Expiration')}
-                </label>
-                <select
-                  id="bundle-expiry"
-                  value={expiresInDays}
-                  onChange={(e) => setExpiresInDays(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none dark:border-[#2C3240] dark:bg-[#0B0E14] dark:text-slate-100"
+                  <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                    {accessMode !== 'open' || requireKey
+                      ? t('Privat · Tersembunyi dari beranda', 'Private · Hidden from directory')
+                      : privacyPreset.startsWith('stealth')
+                        ? t('Stealth · Tidak tampil di beranda', 'Stealth · Hidden from directory')
+                        : t('Publik · Tampil di direktori', 'Public · Listed in directory')}
+                  </span>
+                </div>
+
+                <div
+                  role="radiogroup"
+                  aria-label={t('Pilih mode privasi tautan', 'Choose link privacy mode')}
+                  className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4"
                 >
-                  <option value="7">{t('7 Hari', '7 Days')}</option>
-                  <option value="30">{t('30 Hari', '30 Days')}</option>
-                  <option value="90">{t('90 Hari', '90 Days')}</option>
-                  <option value="0">{t('Tanpa Kedaluwarsa', 'No Expiration')}</option>
-                </select>
+                  {(
+                    [
+                      {
+                        id: 'public_unlocked' as SharePrivacyPreset,
+                        labelId: 'Publik Terbuka',
+                        labelEn: 'Public Unlocked',
+                        descId: 'Tampil di direktori & langsung unduh',
+                        descEn: 'Listed publicly, direct download',
+                        icon: Globe,
+                      },
+                      {
+                        id: 'public_locked' as SharePrivacyPreset,
+                        labelId: 'Publik PIN',
+                        labelEn: 'Public PIN',
+                        descId: 'Tampil di direktori, terkunci PIN',
+                        descEn: 'Listed publicly, PIN locked',
+                        icon: Lock,
+                      },
+                      {
+                        id: 'stealth_unlocked' as SharePrivacyPreset,
+                        labelId: 'Stealth Terbuka',
+                        labelEn: 'Stealth Unlocked',
+                        descId: 'Tersembunyi, akses lewat tautan saja',
+                        descEn: 'Unlisted, open via direct link',
+                        icon: EyeOff,
+                      },
+                      {
+                        id: 'stealth_locked' as SharePrivacyPreset,
+                        labelId: 'Stealth PIN',
+                        labelEn: 'Stealth PIN',
+                        descId: 'Tersembunyi dari beranda & terkunci PIN',
+                        descEn: 'Unlisted & PIN protected',
+                        icon: Shield,
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const Icon = opt.icon;
+                    const active = privacyPreset === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        data-testid={`privacy-preset-${opt.id}`}
+                        onClick={() => {
+                          setPrivacyPreset(opt.id);
+                          setErrorMsg(null);
+                        }}
+                        className={`rounded-lg border p-2.5 text-left transition-colors ${
+                          active
+                            ? opt.id.startsWith('stealth')
+                              ? 'border-violet-500 bg-violet-50/60 dark:border-violet-500 dark:bg-violet-950/30'
+                              : 'border-blue-600 bg-blue-50/50 dark:border-blue-500 dark:bg-blue-950/20'
+                            : 'border-slate-200 bg-white hover:bg-slate-50 dark:border-[#232732] dark:bg-[#0B0E14] dark:hover:bg-[#171B24]'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-white">
+                          <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>{t(opt.labelId, opt.labelEn)}</span>
+                        </div>
+                        <p className="mt-1 text-[11px] leading-snug text-slate-600 dark:text-slate-400">
+                          {t(opt.descId, opt.descEn)}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  <label htmlFor="bundle-title" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    {t('Judul Bundel', 'Bundle Title')}
+                  </label>
+                  <input
+                    id="bundle-title"
+                    type="text"
+                    value={title}
+                    onChange={(e) => setTitle(e.target.value)}
+                    placeholder={t('Opsional — otomatis dari nama berkas', 'Optional — defaults to filename')}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-[#2C3240] dark:bg-[#0B0E14] dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="bundle-password" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    <span className="inline-flex items-center gap-1">
+                      <Lock className="h-3 w-3" aria-hidden="true" />
+                      {isLockedPreset
+                        ? t('PIN / Sandi (Wajib)', 'PIN / Password (Required)')
+                        : t('PIN / Sandi (Opsional)', 'PIN / Password (Optional)')}
+                    </span>
+                  </label>
+                  <input
+                    id="bundle-password"
+                    type="password"
+                    required={isLockedPreset}
+                    value={password}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setPassword(val);
+                      if (val.trim()) {
+                        if (privacyPreset === 'public_unlocked') setPrivacyPreset('public_locked');
+                        if (privacyPreset === 'stealth_unlocked') setPrivacyPreset('stealth_locked');
+                      }
+                    }}
+                    placeholder={
+                      isLockedPreset
+                        ? t('Masukkan PIN atau sandi bundel', 'Enter bundle PIN or passphrase')
+                        : t('Kosongkan untuk tanpa PIN', 'Leave blank for no PIN')
+                    }
+                    className={`mt-1 w-full rounded-lg border bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:bg-[#0B0E14] dark:text-slate-100 ${
+                      isLockedPreset && !password.trim()
+                        ? 'border-amber-400 dark:border-amber-600/80'
+                        : 'border-slate-300 dark:border-[#2C3240]'
+                    }`}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="bundle-expiry" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    {t('Masa Aktif Bundel', 'Bundle Expiration')}
+                  </label>
+                  <select
+                    id="bundle-expiry"
+                    value={expiresInDays}
+                    onChange={(e) => setExpiresInDays(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none dark:border-[#2C3240] dark:bg-[#0B0E14] dark:text-slate-100"
+                  >
+                    <option value="7">{t('7 Hari', '7 Days')}</option>
+                    <option value="30">{t('30 Hari', '30 Days')}</option>
+                    <option value="90">{t('90 Hari', '90 Days')}</option>
+                    <option value="0">{t('Tanpa Kedaluwarsa', 'No Expiration')}</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Collapsible VZ RTC Advanced Access Controls */}
+              <div className="rounded-lg border border-slate-200 bg-slate-50/60 dark:border-[#232732] dark:bg-[#0B0E14]/60">
+                <button
+                  type="button"
+                  onClick={() => setAdvancedOpen((prev) => !prev)}
+                  aria-expanded={advancedOpen}
+                  className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs font-semibold text-slate-700 transition-colors hover:text-slate-950 dark:text-slate-300 dark:hover:text-white"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <KeyRound className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                    <span>
+                      {t(
+                        'Kontrol Lanjutan VZ RTC (Slug Kustom, SSO / Allowlist Email, Kunci ?key=...)',
+                        'Advanced VZ RTC Controls (Custom Slug, SSO / Email Allowlist, ?key=...)'
+                      )}
+                    </span>
+                  </span>
+                  {advancedOpen ? (
+                    <ChevronUp className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
+                  ) : (
+                    <ChevronDown className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
+                  )}
+                </button>
+
+                {advancedOpen && (
+                  <div className="space-y-3 border-t border-slate-200 px-3.5 py-3.5 dark:border-[#232732]">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label
+                          htmlFor="bundle-custom-slug"
+                          className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                        >
+                          {t('Slug Kustom (Opsional)', 'Custom Slug (Optional)')}
+                        </label>
+                        <div className="mt-1 flex items-center rounded-lg border border-slate-300 bg-white focus-within:border-blue-500 dark:border-[#2C3240] dark:bg-[#101319]">
+                          <span className="select-none pl-3 font-mono text-xs text-slate-400">
+                            /s/
+                          </span>
+                          <input
+                            id="bundle-custom-slug"
+                            type="text"
+                            value={customSlug}
+                            onChange={(e) => setCustomSlug(e.target.value)}
+                            placeholder="rilis-tim-2026"
+                            className="w-full bg-transparent px-2 py-2 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="bundle-access-mode"
+                          className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                        >
+                          {t('Kontrol Akses Privat (SSO / Email)', 'Private Access Gate (SSO / Email)')}
+                        </label>
+                        <select
+                          id="bundle-access-mode"
+                          value={accessMode}
+                          onChange={(e) =>
+                            setAccessMode(e.target.value as 'open' | 'sso_only' | 'allowlist')
+                          }
+                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none dark:border-[#2C3240] dark:bg-[#101319] dark:text-slate-100"
+                        >
+                          <option value="open">
+                            {t('Mengikuti Mode Privasi di Atas', 'Follow Privacy Preset Above')}
+                          </option>
+                          <option value="sso_only">
+                            {t('Khusus Login Akun VZ (SSO)', 'VZ Account Login Only (SSO)')}
+                          </option>
+                          <option value="allowlist">
+                            {t('Khusus Allowlist Email Akun VZ', 'Specific VZ Account Email Allowlist')}
+                          </option>
+                        </select>
+                      </div>
+                    </div>
+
+                    {accessMode === 'allowlist' && (
+                      <div>
+                        <label
+                          htmlFor="bundle-allowed-emails"
+                          className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                        >
+                          {t(
+                            'Daftar Email Diizinkan (pisahkan koma atau baris baru)',
+                            'Allowed Emails (comma or newline separated)'
+                          )}
+                        </label>
+                        <textarea
+                          id="bundle-allowed-emails"
+                          rows={2}
+                          value={allowedEmailsText}
+                          onChange={(e) => setAllowedEmailsText(e.target.value)}
+                          placeholder="rekan1@vz.gay, rekan2@example.com"
+                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-[#2C3240] dark:bg-[#101319] dark:text-slate-100"
+                        />
+                      </div>
+                    )}
+
+                    <label className="flex cursor-pointer items-start gap-2 text-xs text-slate-700 dark:text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={requireKey}
+                        onChange={(e) => setRequireKey(e.target.checked)}
+                        className="mt-0.5 h-3.5 w-3.5 rounded accent-blue-600"
+                      />
+                      <span>
+                        {t(
+                          'Wajibkan Kunci Undangan Pribadi (?key=pk_...) — buat kunci sekali pakai atau berkuota di halaman Dashboard setelah bundel dibuat.',
+                          'Require Personal Invite Key (?key=pk_...) — generate single-use or capped invite keys from the Dashboard right after creation.'
+                        )}
+                      </span>
+                    </label>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -2607,6 +3022,13 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
                     </>
                   )}
                 </button>
+                <Link
+                  href="/dashboard"
+                  className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-100 dark:border-[#2C3240] dark:text-slate-200 dark:hover:bg-[#171B24]"
+                >
+                  <LayoutDashboard className="h-4 w-4" aria-hidden="true" />
+                  <span>{t('Kelola di Dashboard', 'Manage in Dashboard')}</span>
+                </Link>
               </div>
             </motion.div>
           ) : (

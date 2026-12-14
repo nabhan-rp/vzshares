@@ -1137,4 +1137,212 @@ test('Upload transfer telemetry computes smoothed speed, remaining bytes, ETA, a
   assert.ok(snap.etaSeconds && snap.etaSeconds >= 8 && snap.etaSeconds <= 10);
 });
 
+test('VZ RTC access policy enforces 4 privacy presets, stealth/private isolation, owner bypass, SSO/allowlist, ?key=, pause, expiry, tombstone 410, and slug rules', async () => {
+  const {
+    evaluateShareAccess,
+    isPublicDirectoryVisible,
+    resolvePrivacyConfig,
+    validateCustomSlug,
+  } = await import('./access-policy');
+
+  // 1. 4 explicit presets map cleanly to visibility & directory inclusion
+  const pubOpen = resolvePrivacyConfig({ privacyPreset: 'public_unlocked', hasPassword: false });
+  assert.equal(pubOpen.visibility, 'public');
+  assert.equal(pubOpen.accessMode, 'open');
+  assert.equal(isPublicDirectoryVisible({ visibility: pubOpen.visibility, isActive: true }), true);
+
+  const pubPin = resolvePrivacyConfig({ privacyPreset: 'public_locked', hasPassword: true });
+  assert.equal(pubPin.visibility, 'public');
+  assert.equal(pubPin.accessMode, 'pin');
+  assert.equal(isPublicDirectoryVisible({ visibility: pubPin.visibility, isActive: true }), true);
+
+  const stealthOpen = resolvePrivacyConfig({ privacyPreset: 'stealth_unlocked', hasPassword: false });
+  assert.equal(stealthOpen.visibility, 'stealth');
+  assert.equal(isPublicDirectoryVisible({ visibility: stealthOpen.visibility, isActive: true }), false);
+
+  const stealthPin = resolvePrivacyConfig({ privacyPreset: 'stealth_locked', hasPassword: true });
+  assert.equal(stealthPin.visibility, 'stealth');
+  assert.equal(stealthPin.accessMode, 'pin');
+  assert.equal(isPublicDirectoryVisible({ visibility: stealthPin.visibility, isActive: true }), false);
+
+  // Private controls (SSO, allowlist, requireKey) automatically force private visibility (hidden from directory)
+  const privateAllow = resolvePrivacyConfig({
+    privacyPreset: 'public_unlocked',
+    accessMode: 'allowlist',
+    allowedEmails: ['Alice@VZ.gay', 'bob@example.com'],
+    hasPassword: false,
+  });
+  assert.equal(privateAllow.visibility, 'private');
+  assert.deepEqual(privateAllow.allowedEmails, ['alice@vz.gay', 'bob@example.com']);
+  assert.equal(isPublicDirectoryVisible({ visibility: privateAllow.visibility, isActive: true }), false);
+
+  // Paused or expired public bundles are excluded from public directory
+  assert.equal(isPublicDirectoryVisible({ visibility: 'public', isActive: false }), false);
+  assert.equal(
+    isPublicDirectoryVisible({ visibility: 'public', isActive: true, expiresAt: '2020-01-01T00:00:00Z' }, Date.parse('2026-01-01T00:00:00Z')),
+    false
+  );
+
+  // 2. Access gates evaluation
+  const baseSubject = {
+    slug: 'rahasia-tim',
+    ownerSub: 'owner-1',
+    visibility: 'private' as const,
+    privacyPreset: 'stealth_locked' as const,
+    accessMode: 'allowlist' as const,
+    allowedEmails: ['alice@vz.gay'],
+    requireKey: true,
+    hasPassword: true,
+    isActive: true,
+    isRevoked: false,
+    expiresAt: null,
+  };
+
+  // Tombstone -> HTTP 410 even before other checks
+  const tombRes = evaluateShareAccess({ bundle: null, tombstoned: true });
+  assert.equal(tombRes.allowed, false);
+  assert.equal(tombRes.code, 'revoked_tombstone');
+  assert.equal(tombRes.httpStatus, 410);
+
+  // Owner bypasses paused, SSO, allowlist, ?key=, and PIN gates
+  const ownerRes = evaluateShareAccess({
+    bundle: { ...baseSubject, isActive: false },
+    viewerSub: 'owner-1',
+  });
+  assert.equal(ownerRes.allowed, true);
+  assert.equal(ownerRes.code, 'owner_bypass');
+
+  // Visitor on paused bundle -> 403 paused
+  const pausedRes = evaluateShareAccess({
+    bundle: { ...baseSubject, isActive: false },
+    viewerSub: 'other-user',
+  });
+  assert.equal(pausedRes.allowed, false);
+  assert.equal(pausedRes.code, 'paused');
+  assert.equal(pausedRes.httpStatus, 403);
+
+  // Visitor without SSO -> 401 sso_required
+  const ssoNeed = evaluateShareAccess({ bundle: baseSubject, viewerSub: null });
+  assert.equal(ssoNeed.allowed, false);
+  assert.equal(ssoNeed.code, 'sso_required');
+  assert.equal(ssoNeed.httpStatus, 401);
+
+  // Visitor signed in with unlisted email -> 403 email_not_allowed
+  const emailDenied = evaluateShareAccess({
+    bundle: baseSubject,
+    viewerSub: 'user-2',
+    viewerEmail: 'intruder@example.com',
+  });
+  assert.equal(emailDenied.allowed, false);
+  assert.equal(emailDenied.code, 'email_not_allowed');
+
+  // Allowed email missing ?key= -> 403 key_required
+  const keyNeed = evaluateShareAccess({
+    bundle: baseSubject,
+    viewerSub: 'user-alice',
+    viewerEmail: 'ALICE@vz.gay',
+  });
+  assert.equal(keyNeed.allowed, false);
+  assert.equal(keyNeed.code, 'key_required');
+
+  // Allowed email + valid key + missing PIN -> 401 pin_required
+  const pinNeed = evaluateShareAccess({
+    bundle: baseSubject,
+    viewerSub: 'user-alice',
+    viewerEmail: 'alice@vz.gay',
+    providedKey: 'pk_valid',
+    keyVerified: true,
+  });
+  assert.equal(pinNeed.allowed, false);
+  assert.equal(pinNeed.code, 'pin_required');
+
+  // All gates satisfied -> allowed 200
+  const allOk = evaluateShareAccess({
+    bundle: baseSubject,
+    viewerSub: 'user-alice',
+    viewerEmail: 'alice@vz.gay',
+    providedKey: 'pk_valid',
+    keyVerified: true,
+    providedPin: '1234',
+    pinVerified: true,
+  });
+  assert.equal(allOk.allowed, true);
+  assert.equal(allOk.httpStatus, 200);
+
+  // 3. Custom slug validator blocks reserved slugs, double hyphen, and short slugs
+  assert.equal(validateCustomSlug('dashboard').valid, false);
+  assert.equal(validateCustomSlug('ab').valid, false);
+  assert.equal(validateCustomSlug('bad--slug').valid, false);
+  assert.equal(validateCustomSlug('Rilis-Tim-2026').valid, true);
+  assert.equal(validateCustomSlug('Rilis-Tim-2026').normalized, 'rilis-tim-2026');
+});
+
+test('R2 single-file SHA-256 deduplication matches streaming digest and all 3 upload flows including 0-R2 direct browser mirrors remain intact', async () => {
+  const { createHash } = await import('node:crypto');
+  const { buildR2SingleFileKey, verifySha256Diff } = await import('./access-policy');
+  const { computeFileSha256Streaming, IncrementalSha256 } = await import('./browser-sha256');
+  const { planUploadExecution } = await import('./upload-router');
+
+  // 1. Streaming pure-TS SHA-256 matches Node crypto across multi-chunk buffers
+  const payload = new Uint8Array(256 * 1024 + 137);
+  for (let i = 0; i < payload.length; i += 1) {
+    payload[i] = (i * 31 + 17) & 0xff;
+  }
+  const expectedDigest = createHash('sha256').update(payload).digest('hex');
+
+  const inc = new IncrementalSha256();
+  inc.update(payload.subarray(0, 65536));
+  inc.update(payload.subarray(65536, 190000));
+  inc.update(payload.subarray(190000));
+  assert.equal(inc.digestHex(), expectedDigest);
+
+  const blobDigest = await computeFileSha256Streaming(new Blob([payload]));
+  assert.equal(blobDigest, expectedDigest);
+
+  // 2. Single-file R2 content-addressed key & SHA-256 diff verification
+  const r2Key = buildR2SingleFileKey(blobDigest);
+  assert.equal(r2Key, `transit/sha256/${expectedDigest}`);
+  assert.equal(verifySha256Diff(expectedDigest, blobDigest).matched, true);
+  assert.equal(
+    verifySha256Diff(expectedDigest, '0'.repeat(64)).matched,
+    false
+  );
+
+  // 3. All 3 upload flows remain intact & berkas-besar preset uses 5 zero-R2 direct-browser mirrors
+  const largePreset = UPLOAD_PROFILES.find((p) => p.id === 'berkas-besar');
+  assert.ok(largePreset, 'berkas-besar preset must exist');
+  assert.equal(largePreset.hostIds.length, 5);
+  for (const hostId of largePreset.hostIds) {
+    assert.equal(HOST_MAP[hostId]?.directBrowserCors, true, `Expected ${hostId} to be 0-R2 directBrowserCors`);
+  }
+
+  // Flow 1: Pure Direct Browser (0 R2) for 95 MB on berkas-besar mirrors
+  const flow1 = planUploadExecution({
+    fileSizeBytes: 95 * 1024 * 1024,
+    selectedHostIds: largePreset.hostIds,
+  });
+  assert.equal(flow1.allowed, true);
+  assert.equal(flow1.strategy, 'direct_browser');
+  assert.equal(flow1.serverRelayHostIds.length, 0);
+
+  // Flow 2: Direct Worker Passthrough (0 R2) for <= 10 MiB on non-CORS mirrors
+  const flow2 = planUploadExecution({
+    fileSizeBytes: 8 * 1024 * 1024,
+    selectedHostIds: ['catbox', 'tmpfiles'],
+  });
+  assert.equal(flow2.allowed, true);
+  assert.equal(flow2.strategy, 'direct_server');
+
+  // Flow 3: Hybrid Split (Direct Browser 0-R2 + 1-File R2 SHA-256 Transit) for 95 MB mixed mirrors
+  const flow3Hybrid = planUploadExecution({
+    fileSizeBytes: 95 * 1024 * 1024,
+    selectedHostIds: ['vzfiles', 'gofile', 'catbox', 'uguu'],
+  });
+  assert.equal(flow3Hybrid.allowed, true);
+  assert.equal(flow3Hybrid.strategy, 'hybrid_split');
+  assert.deepEqual(flow3Hybrid.directBrowserHostIds, ['vzfiles', 'gofile']);
+  assert.deepEqual(flow3Hybrid.serverRelayHostIds, ['catbox', 'uguu']);
+});
+
+
 
