@@ -1,5 +1,5 @@
 import type { Metadata, Viewport } from 'next';
-import { DM_Sans, JetBrains_Mono, Plus_Jakarta_Sans } from 'next/font/google';
+import localFont from 'next/font/local';
 import { AppProviders } from '@/components/AppProviders';
 import { SiteFooter } from '@/components/SiteFooter';
 import { SiteHeader } from '@/components/SiteHeader';
@@ -7,21 +7,24 @@ import { HOST_CATALOG_STATS } from '@/lib/hosts-registry';
 import { buildRootJsonLdGraph, CANONICAL_ORIGIN } from '@/lib/seo-schema';
 import './globals.css';
 
-const plusJakartaSans = Plus_Jakarta_Sans({
-  subsets: ['latin'],
-  weight: ['500', '600', '700', '800'],
+const plusJakartaSans = localFont({
+  src: './fonts/plus-jakarta-sans-latin.woff2',
+  weight: '500 800',
+  display: 'swap',
   variable: '--font-jakarta',
 });
 
-const dmSans = DM_Sans({
-  subsets: ['latin'],
-  weight: ['400', '500', '600', '700'],
+const dmSans = localFont({
+  src: './fonts/dm-sans-latin.woff2',
+  weight: '400 700',
+  display: 'swap',
   variable: '--font-dm-sans',
 });
 
-const jetbrainsMono = JetBrains_Mono({
-  subsets: ['latin'],
-  weight: ['400', '500', '600'],
+const jetbrainsMono = localFont({
+  src: './fonts/jetbrains-mono-latin.woff2',
+  weight: '400 600',
+  display: 'swap',
   variable: '--font-jetbrains',
 });
 
