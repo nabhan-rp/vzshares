@@ -86,8 +86,10 @@ export function SiteHeader() {
               <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-slate-900 text-white dark:border-[#2C3240] dark:bg-[#171B24] dark:text-blue-400">
                 <Share2 className="h-4 w-4" aria-hidden="true" />
               </span>
-              <span className="font-display text-base font-bold tracking-tight">VZ Shares</span>
-              <span className="hidden font-mono text-xs text-slate-500 sm:inline dark:text-slate-400">
+              <span className="font-display text-base font-bold tracking-tight whitespace-nowrap">
+                VZ Shares
+              </span>
+              <span className="hidden font-mono text-xs text-slate-500 whitespace-nowrap sm:inline dark:text-slate-400">
                 shares.vz.gay
               </span>
             </Link>
@@ -251,6 +253,22 @@ export function SiteHeader() {
                   English
                 </button>
               </div>
+            </div>
+            <div className="mt-2.5 flex items-center justify-between border-t border-slate-200 pt-2.5 dark:border-[#232732]">
+              <span className="text-xs text-slate-500 dark:text-slate-400">
+                {t('Kebijakan Layanan', 'Legal Policy')}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setLegalModal('all');
+                }}
+                className="inline-flex items-center gap-1.5 rounded bg-slate-100 px-2.5 py-1 text-xs font-medium text-blue-600 hover:bg-slate-200 dark:bg-[#171B24] dark:text-blue-400 dark:hover:bg-[#1F2532]"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{t('Privasi & Ketentuan', 'Privacy & Terms')}</span>
+              </button>
             </div>
           </div>
         )}

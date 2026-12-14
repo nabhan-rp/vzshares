@@ -98,21 +98,24 @@ crons = ["*/15 * * * *"]
 binding = "WORKER_SELF_REFERENCE"
 service = "vzshares"
 
-[[services]]
-binding = "VZACCOUNTS"
-service = "vzaccounts"
-
-[[services]]
-binding = "VZFILES"
-service = "vzfiles"
-
-[[services]]
-binding = "VZDESK_SERVICE"
-service = "vzdesk"
-
-[[services]]
-binding = "VZLIBRARY_SERVICE"
-service = "vzlibrary"
+# Opsional: aktifkan kembali binding di bawah ini hanya setelah Worker terkait
+# (vzaccounts, vzfiles, vzdesk, vzlibrary) sudah ter-deploy di akun Cloudflare yang sama.
+# Jika tidak diaktifkan, VZ Shares otomatis memakai endpoint HTTPS publik (vz.gay).
+# [[services]]
+# binding = "VZACCOUNTS"
+# service = "vzaccounts"
+#
+# [[services]]
+# binding = "VZFILES"
+# service = "vzfiles"
+#
+# [[services]]
+# binding = "VZDESK_SERVICE"
+# service = "vzdesk"
+#
+# [[services]]
+# binding = "VZLIBRARY_SERVICE"
+# service = "vzlibrary"
 
 # ── Public Non-Secret Environment Variables ──────────────────────────────────
 [vars]

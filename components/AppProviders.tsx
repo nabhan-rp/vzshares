@@ -63,6 +63,11 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
         if (savedLocale === 'id' || savedLocale === 'en') {
           setLocaleState(savedLocale);
         }
+
+        const legalAck = localStorage.getItem('vzshares_legal_ack_v1');
+        if (legalAck !== '1') {
+          setLegalModal('all');
+        }
       } catch {
         applyThemeClass('dark');
       }
@@ -158,6 +163,15 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
     return false;
   }, []);
 
+  const closeLegalModal = useCallback(() => {
+    try {
+      localStorage.setItem('vzshares_legal_ack_v1', '1');
+    } catch {
+      // ignore storage write errors
+    }
+    setLegalModal(null);
+  }, []);
+
   const t = useCallback(
     (idText: string, enText: string) => (locale === 'id' ? idText : enText),
     [locale]
@@ -189,7 +203,7 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
       <LegalPolicyModal
         openTab={legalModal}
         onChangeTab={setLegalModal}
-        onClose={() => setLegalModal(null)}
+        onClose={closeLegalModal}
       />
     </AppContext.Provider>
   );

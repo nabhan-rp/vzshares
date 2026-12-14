@@ -48,8 +48,8 @@ npx wrangler queues create vz-shares-fanout
 npx wrangler queues create vz-shares-link-checks
 ```
 
-### E. Service Bindings Cross-Worker Ekosistem VZ
-Pastikan worker-worker berikut telah aktif di akun Cloudflare yang sama (atau sesuaikan nama `service` di `wrangler.toml`):
+### E. Service Bindings Cross-Worker Ekosistem VZ (Opsional)
+`WORKER_SELF_REFERENCE -> vzshares` aktif secara bawaan untuk OpenNext. Binding lintas-Worker lain (`VZACCOUNTS`, `VZFILES`, `VZDESK_SERVICE`, `VZLIBRARY_SERVICE`) di-comment pada `wrangler.toml` agar deploy tidak gagal dengan galat `10143` jika Worker tersebut belum dibuat di akun Cloudflare Anda—VZ Shares otomatis memakai fallback HTTPS publik (`https://accounts.vz.gay`, `https://files.vz.gay`, `https://desk.vz.gay`). Aktifkan kembali baris `[[services]]` terkait setelah Worker-nya tersedia di akun yang sama:
 - `VZACCOUNTS` -> `vzaccounts`
 - `VZFILES` -> `vzfiles`
 - `VZDESK_SERVICE` -> `vzdesk` (verifikasi kebijakan 6-matriks `.vz*` live)
