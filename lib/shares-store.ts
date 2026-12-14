@@ -414,7 +414,9 @@ function resolveSlugForCreate(
 
 export function createBundle(input: CreateBundleInput): PublicShareBundle {
   const store = getStore();
-  const trimmedPass = (input.password || '').trim();
+  const isExplicitUnlockedPreset =
+    input.privacyPreset === 'public_unlocked' || input.privacyPreset === 'stealth_unlocked';
+  const trimmedPass = isExplicitUnlockedPreset ? '' : (input.password || '').trim();
   const passData = trimmedPass ? hashPassphrase(trimmedPass) : null;
   const resolvedPrivacy = resolvePrivacyConfig({
     privacyPreset: input.privacyPreset,
@@ -1015,7 +1017,9 @@ export async function createBundleAsync(input: CreateBundleInput): Promise<Publi
     }
   }
 
-  const trimmedPass = (input.password || '').trim();
+  const isExplicitUnlockedPreset =
+    input.privacyPreset === 'public_unlocked' || input.privacyPreset === 'stealth_unlocked';
+  const trimmedPass = isExplicitUnlockedPreset ? '' : (input.password || '').trim();
   const passData = trimmedPass ? hashPassphrase(trimmedPass) : null;
   const resolvedPrivacy = resolvePrivacyConfig({
     privacyPreset: input.privacyPreset,
@@ -1183,18 +1187,21 @@ export async function updateOwnerBundleAsync(
     targetSlug = check.normalized;
   }
 
+  const requestedUnlockedPreset =
+    patch.privacyPreset === 'public_unlocked' || patch.privacyPreset === 'stealth_unlocked';
+
   let hasPassword = existing.hasPassword;
   let passwordSalt = existing.passwordSalt;
   let passwordHash = existing.passwordHash;
-  if (patch.password && patch.password.trim()) {
+  if (requestedUnlockedPreset || patch.clearPassword) {
+    hasPassword = false;
+    passwordSalt = undefined;
+    passwordHash = undefined;
+  } else if (patch.password && patch.password.trim()) {
     const hashed = hashPassphrase(patch.password.trim());
     hasPassword = true;
     passwordSalt = hashed.salt;
     passwordHash = hashed.hash;
-  } else if (patch.clearPassword) {
-    hasPassword = false;
-    passwordSalt = undefined;
-    passwordHash = undefined;
   }
 
   const resolvedPrivacy = resolvePrivacyConfig({
@@ -1205,6 +1212,15 @@ export async function updateOwnerBundleAsync(
     allowedEmails: patch.allowedEmails ?? existing.allowedEmails,
     requireKey: patch.requireKey ?? existing.requireKey,
   });
+
+  if (
+    resolvedPrivacy.privacyPreset === 'public_unlocked' ||
+    resolvedPrivacy.privacyPreset === 'stealth_unlocked'
+  ) {
+    hasPassword = false;
+    passwordSalt = undefined;
+    passwordHash = undefined;
+  }
 
   if (
     (resolvedPrivacy.privacyPreset === 'public_locked' ||

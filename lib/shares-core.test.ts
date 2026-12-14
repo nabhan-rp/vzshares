@@ -1344,5 +1344,45 @@ test('R2 single-file SHA-256 deduplication matches streaming digest and all 3 up
   assert.deepEqual(flow3Hybrid.serverRelayHostIds, ['catbox', 'uguu']);
 });
 
+test('unlocked privacy presets (public_unlocked & stealth_unlocked) strictly ignore/clear PINs', async () => {
+  const { createBundle, createBundleAsync, updateOwnerBundleAsync } = await import('./shares-store');
+
+  const b1 = createBundle({
+    title: 'Open Public Bundle',
+    fileName: 'open.bin',
+    fileSizeBytes: 128,
+    privacyPreset: 'public_unlocked',
+    password: 'stray-pin-should-be-ignored',
+    mirrors: [],
+  });
+  assert.equal(b1.privacyPreset, 'public_unlocked');
+  assert.equal(b1.hasPassword, false);
+  assert.equal(b1.accessMode, 'open');
+
+  const b2 = await createBundleAsync({
+    title: 'Locked Stealth Bundle',
+    fileName: 'stealth.bin',
+    fileSizeBytes: 256,
+    ownerSub: 'owner-pin-test',
+    privacyPreset: 'stealth_locked',
+    password: 'secret-pin',
+    mirrors: [],
+  });
+  assert.equal(b2.privacyPreset, 'stealth_locked');
+  assert.equal(b2.hasPassword, true);
+  assert.equal(b2.accessMode, 'pin');
+
+  // Switching to stealth_unlocked clears existing PIN even if password is sent
+  const switched = await updateOwnerBundleAsync(b2.slug, 'owner-pin-test', {
+    privacyPreset: 'stealth_unlocked',
+    password: 'ignored-new-pin',
+  });
+  assert.ok(switched.bundle);
+  assert.equal(switched.bundle.privacyPreset, 'stealth_unlocked');
+  assert.equal(switched.bundle.hasPassword, false);
+  assert.equal(switched.bundle.accessMode, 'open');
+});
+
+
 
 

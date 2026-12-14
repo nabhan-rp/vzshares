@@ -287,8 +287,8 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
   const effectiveAccessMode: ShareAccessMode = useMemo(() => {
     if (accessMode === 'allowlist') return 'allowlist';
     if (accessMode === 'sso_only') return 'sso_only';
-    return isLockedPreset || Boolean(password.trim()) ? 'pin' : 'open';
-  }, [accessMode, isLockedPreset, password]);
+    return isLockedPreset ? 'pin' : 'open';
+  }, [accessMode, isLockedPreset]);
 
   const directCorsSelectedCount = useMemo(
     () => selectedHostIds.filter((id) => Boolean(HOST_MAP[id]?.directBrowserCors)).length,
@@ -1047,7 +1047,7 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
           uploadId,
           slug: customSlug.trim() || undefined,
           title: title.trim() || params.file.name,
-          password: password.trim() || undefined,
+          password: isLockedPreset && password.trim() ? password.trim() : undefined,
           privacyPreset,
           accessMode: effectiveAccessMode,
           allowedEmails: accessMode === 'allowlist' ? normalizedAllowedEmails : undefined,
@@ -1392,7 +1392,7 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
               form.append('allowedEmails', JSON.stringify(normalizedAllowedEmails));
             }
             if (requireKey) form.append('requireKey', 'true');
-            if (password.trim()) form.append('password', password.trim());
+            if (isLockedPreset && password.trim()) form.append('password', password.trim());
             if (expiresInDays !== '0') form.append('expiresInDays', expiresInDays);
             if (notes.trim()) form.append('notes', notes.trim());
             if (Object.keys(savedApiKeys).length > 0) {
@@ -1575,7 +1575,7 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
               fileName: fileToUpload.name,
               fileSizeBytes: fileToUpload.size,
               mimeType: fileToUpload.type || 'application/octet-stream',
-              password: password.trim() || undefined,
+              password: isLockedPreset && password.trim() ? password.trim() : undefined,
               privacyPreset,
               accessMode: effectiveAccessMode,
               allowedEmails: accessMode === 'allowlist' ? normalizedAllowedEmails : undefined,
@@ -1734,7 +1734,7 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
             hostIds: selectedHostIds,
             slug: customSlug.trim() || undefined,
             title: title.trim() || undefined,
-            password: password.trim() || undefined,
+            password: isLockedPreset && password.trim() ? password.trim() : undefined,
             privacyPreset,
             accessMode: effectiveAccessMode,
             allowedEmails: accessMode === 'allowlist' ? normalizedAllowedEmails : undefined,
@@ -1810,7 +1810,7 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
             title: title.trim() || manualFileName.trim() || 'Bundel Multi-Mirror',
             fileName: manualFileName.trim() || title.trim() || 'berkas-mirror.zip',
             fileSizeBytes: sizeBytes,
-            password: password.trim() || undefined,
+            password: isLockedPreset && password.trim() ? password.trim() : undefined,
             privacyPreset,
             accessMode: effectiveAccessMode,
             allowedEmails: accessMode === 'allowlist' ? normalizedAllowedEmails : undefined,
@@ -2605,6 +2605,9 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
                         data-testid={`privacy-preset-${opt.id}`}
                         onClick={() => {
                           setPrivacyPreset(opt.id);
+                          if (opt.id === 'public_unlocked' || opt.id === 'stealth_unlocked') {
+                            setPassword('');
+                          }
                           setErrorMsg(null);
                         }}
                         className={`rounded-lg border p-2.5 text-left transition-colors ${
@@ -2642,37 +2645,51 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
                     className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-[#2C3240] dark:bg-[#0B0E14] dark:text-slate-100"
                   />
                 </div>
-                <div>
-                  <label htmlFor="bundle-password" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    <span className="inline-flex items-center gap-1">
-                      <Lock className="h-3 w-3" aria-hidden="true" />
+                <div className={!isLockedPreset ? 'cursor-not-allowed' : ''}>
+                  <label
+                    htmlFor="bundle-password"
+                    className={`block text-xs font-medium ${
+                      isLockedPreset
+                        ? 'text-slate-700 dark:text-slate-300'
+                        : 'cursor-not-allowed text-slate-400 dark:text-slate-500'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                      <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
                       {isLockedPreset
                         ? t('PIN / Sandi (Wajib)', 'PIN / Password (Required)')
-                        : t('PIN / Sandi (Opsional)', 'PIN / Password (Optional)')}
+                        : t('PIN / Sandi (Nonaktif)', 'PIN / Password (Locked)')}
                     </span>
                   </label>
                   <input
                     id="bundle-password"
                     type="password"
+                    disabled={!isLockedPreset}
                     required={isLockedPreset}
-                    value={password}
+                    value={isLockedPreset ? password : ''}
                     onChange={(e) => {
-                      const val = e.target.value;
-                      setPassword(val);
-                      if (val.trim()) {
-                        if (privacyPreset === 'public_unlocked') setPrivacyPreset('public_locked');
-                        if (privacyPreset === 'stealth_unlocked') setPrivacyPreset('stealth_locked');
-                      }
+                      if (!isLockedPreset) return;
+                      setPassword(e.target.value);
                     }}
+                    title={
+                      !isLockedPreset
+                        ? t(
+                            'Nonaktif pada mode Terbuka — pilih Publik PIN atau Stealth PIN untuk mengisi PIN',
+                            'Disabled in Open mode — select Public PIN or Stealth PIN to enter a PIN'
+                          )
+                        : undefined
+                    }
                     placeholder={
                       isLockedPreset
                         ? t('Masukkan PIN atau sandi bundel', 'Enter bundle PIN or passphrase')
-                        : t('Kosongkan untuk tanpa PIN', 'Leave blank for no PIN')
+                        : t('Dinonaktifkan — tanpa PIN', 'Disabled — no PIN')
                     }
-                    className={`mt-1 w-full rounded-lg border bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:bg-[#0B0E14] dark:text-slate-100 ${
-                      isLockedPreset && !password.trim()
-                        ? 'border-amber-400 dark:border-amber-600/80'
-                        : 'border-slate-300 dark:border-[#2C3240]'
+                    className={`mt-1 w-full rounded-lg border px-3 py-2 text-sm focus:outline-none ${
+                      !isLockedPreset
+                        ? 'cursor-not-allowed select-none border-slate-200 bg-slate-100 text-slate-400 placeholder:text-slate-400 dark:border-[#1E232D] dark:bg-[#141820] dark:text-slate-500 dark:placeholder:text-slate-600'
+                        : isLockedPreset && !password.trim()
+                          ? 'border-amber-400 bg-white text-slate-900 placeholder:text-slate-400 focus:border-blue-500 dark:border-amber-600/80 dark:bg-[#0B0E14] dark:text-slate-100'
+                          : 'border-slate-300 bg-white text-slate-900 placeholder:text-slate-400 focus:border-blue-500 dark:border-[#2C3240] dark:bg-[#0B0E14] dark:text-slate-100'
                     }`}
                   />
                 </div>

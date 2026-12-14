@@ -60,7 +60,6 @@ export function EditLinkModal({
   const [allowedEmailsText, setAllowedEmailsText] = useState((bundle.allowedEmails || []).join(', '));
   const [requireKey, setRequireKey] = useState(Boolean(bundle.requireKey));
   const [newPassword, setNewPassword] = useState('');
-  const [clearPassword, setClearPassword] = useState(false);
   const [expiresInDays, setExpiresInDays] = useState<string>('keep');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -106,12 +105,12 @@ export function EditLinkModal({
               : 'open',
         allowedEmails: parsedEmails,
         requireKey,
-        clearPassword: !isLockedPreset && clearPassword,
+        clearPassword: !isLockedPreset,
       };
       if (customSlug.trim() && customSlug.trim().toLowerCase() !== bundle.slug) {
         payload.newSlug = customSlug.trim().toLowerCase();
       }
-      if (newPassword.trim()) {
+      if (isLockedPreset && newPassword.trim()) {
         payload.password = newPassword.trim();
         payload.clearPassword = false;
       }
@@ -259,9 +258,7 @@ export function EditLinkModal({
                     onClick={() => {
                       setPrivacyPreset(opt.id);
                       if (opt.id === 'public_unlocked' || opt.id === 'stealth_unlocked') {
-                        setClearPassword(true);
-                      } else {
-                        setClearPassword(false);
+                        setNewPassword('');
                       }
                     }}
                     className={`flex items-start gap-2.5 rounded-lg border p-2.5 text-left transition-colors ${
@@ -288,36 +285,64 @@ export function EditLinkModal({
           </div>
 
           {/* PIN / Passphrase */}
-          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 dark:border-[#232732] dark:bg-[#0B0E14]">
+          <div
+            className={`rounded-lg border p-3.5 transition-colors ${
+              isLockedPreset
+                ? 'border-slate-200 bg-slate-50 dark:border-[#232732] dark:bg-[#0B0E14]'
+                : 'cursor-not-allowed border-slate-200/80 bg-slate-100/90 dark:border-[#1E232D] dark:bg-[#0D1017]'
+            }`}
+          >
             <div className="flex items-center justify-between gap-2">
-              <label htmlFor="edit-pin" className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                {isLockedPreset
-                  ? t('PIN / Sandi Proteksi (Wajib untuk Mode PIN)', 'Protection PIN / Password (Required for PIN mode)')
-                  : t('Ubah / Tambah PIN (Opsional)', 'Set / Change PIN (Optional)')}
+              <label
+                htmlFor="edit-pin"
+                className={`inline-flex items-center gap-1.5 text-xs font-medium ${
+                  isLockedPreset
+                    ? 'text-slate-700 dark:text-slate-300'
+                    : 'cursor-not-allowed text-slate-400 dark:text-slate-500'
+                }`}
+              >
+                <Lock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  {isLockedPreset
+                    ? t('PIN / Sandi Proteksi (Wajib untuk Mode PIN)', 'Protection PIN / Password (Required for PIN mode)')
+                    : t('PIN / Sandi (Nonaktif · Mode Terbuka)', 'PIN / Password (Disabled · Open Mode)')}
+                </span>
               </label>
               {bundle.hasPassword && !isLockedPreset && (
-                <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
-                  <input
-                    type="checkbox"
-                    checked={clearPassword}
-                    onChange={(e) => setClearPassword(e.target.checked)}
-                    className="rounded border-slate-300"
-                  />
-                  <span>{t('Hapus PIN lama', 'Clear existing PIN')}</span>
-                </label>
+                <span className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                  {t('PIN lama akan dihapus otomatis', 'Existing PIN will be cleared')}
+                </span>
               )}
             </div>
             <input
               id="edit-pin"
               type="password"
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              placeholder={
-                bundle.hasPassword
-                  ? t('Kosongkan untuk pertahankan PIN saat ini', 'Leave blank to keep current PIN')
-                  : t('Masukkan PIN / sandi baru...', 'Enter new PIN / password...')
+              disabled={!isLockedPreset}
+              value={isLockedPreset ? newPassword : ''}
+              onChange={(e) => {
+                if (!isLockedPreset) return;
+                setNewPassword(e.target.value);
+              }}
+              title={
+                !isLockedPreset
+                  ? t(
+                      'Nonaktif pada mode Terbuka — pilih Publik PIN atau Stealth PIN untuk mengisi PIN',
+                      'Disabled in Open mode — select Public PIN or Stealth PIN to set a PIN'
+                    )
+                  : undefined
               }
-              className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none dark:border-[#2C3240] dark:bg-[#101319] dark:text-slate-100"
+              placeholder={
+                !isLockedPreset
+                  ? t('Dinonaktifkan — tautan terbuka tanpa PIN', 'Disabled — open link without PIN')
+                  : bundle.hasPassword
+                    ? t('Kosongkan untuk pertahankan PIN saat ini', 'Leave blank to keep current PIN')
+                    : t('Masukkan PIN / sandi baru...', 'Enter new PIN / password...')
+              }
+              className={`mt-1.5 w-full rounded-lg border px-3 py-2 text-sm focus:outline-none ${
+                !isLockedPreset
+                  ? 'cursor-not-allowed select-none border-slate-200 bg-slate-200/70 text-slate-400 placeholder:text-slate-400 dark:border-[#1E232D] dark:bg-[#141820] dark:text-slate-500 dark:placeholder:text-slate-600'
+                  : 'border-slate-300 bg-white text-slate-900 focus:border-blue-500 dark:border-[#2C3240] dark:bg-[#101319] dark:text-slate-100'
+              }`}
             />
           </div>
 
