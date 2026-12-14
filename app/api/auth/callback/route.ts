@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
   consumeOidcStateOnce,
+  fetchVzAccountsEndpoint,
   getCookieAttributes,
   getVzAccountsConfig,
   isRequestHttps,
@@ -62,7 +63,7 @@ export async function GET(req: NextRequest) {
       body.set('client_secret', cfg.clientSecret);
     }
 
-    const tokenRes = await fetch(`${cfg.issuer}/oauth/token`, {
+    const tokenRes = await fetchVzAccountsEndpoint(`${cfg.issuer}/oauth/token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: body.toString(),
@@ -70,6 +71,7 @@ export async function GET(req: NextRequest) {
     });
 
     if (!tokenRes.ok) {
+      console.warn('[vzshares-auth] OIDC token exchange failed with HTTP', tokenRes.status);
       return redirectAndClearTx('/?auth=token_failed');
     }
 
@@ -81,7 +83,7 @@ export async function GET(req: NextRequest) {
       return redirectAndClearTx('/?auth=token_missing');
     }
 
-    // Verify OIDC ID token signature (JWKS) + iss + aud + exp + nonce whenever issued
+    // Verify OIDC ID token signature (JWKS via Web Crypto) + iss + aud + exp + nonce whenever issued
     // and enforce id_token presence in production environments.
     let verifiedSub: string | undefined;
     if (tokenJson.id_token) {
@@ -92,6 +94,7 @@ export async function GET(req: NextRequest) {
         expectedNonce: tx.nonce,
       });
       if (!verified.ok) {
+        console.warn('[vzshares-auth] OIDC ID token rejected:', verified.reason);
         return redirectAndClearTx('/?auth=id_token_invalid');
       }
       verifiedSub = verified.claims.sub;
@@ -99,12 +102,13 @@ export async function GET(req: NextRequest) {
       return redirectAndClearTx('/?auth=id_token_missing');
     }
 
-    const userInfoRes = await fetch(`${cfg.issuer}/oauth/userinfo`, {
+    const userInfoRes = await fetchVzAccountsEndpoint(`${cfg.issuer}/oauth/userinfo`, {
       headers: { Authorization: `Bearer ${tokenJson.access_token}` },
       signal: AbortSignal.timeout(10_000),
     });
 
     if (!userInfoRes.ok) {
+      console.warn('[vzshares-auth] OIDC userinfo failed with HTTP', userInfoRes.status);
       return redirectAndClearTx('/?auth=userinfo_failed');
     }
 

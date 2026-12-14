@@ -686,10 +686,75 @@ test('OIDC state consumption rejects replayed authorization callbacks', async ()
   assert.equal(await consumeOidcStateOnce(''), false);
 });
 
-test('OIDC ID token verification enforces JWKS signature, issuer, audience, exp, and nonce', async () => {
+test('OIDC ID token verification enforces Web Crypto JWKS signature (ES256 & RS256), issuer, audience, exp, and nonce', async () => {
   const { generateKeyPairSync, createSign } = await import('node:crypto');
   const { verifyOidcJwtWithJwk } = await import('./vz-accounts');
 
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  // 1. ES256 (ECDSA P-256 IEEE-P1363) — exact format issued by accounts.vz.gay
+  const ecPair = await globalThis.crypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    true,
+    ['sign', 'verify']
+  );
+  const ecPubJwk = {
+    ...(await globalThis.crypto.subtle.exportKey('jwk', ecPair.publicKey)),
+    kid: 'vzaccounts-es256-1',
+    use: 'sig',
+    alg: 'ES256',
+  };
+  const signEs256 = async (header: object, payload: object) => {
+    const h = Buffer.from(JSON.stringify(header)).toString('base64url');
+    const p = Buffer.from(JSON.stringify(payload)).toString('base64url');
+    const data = new TextEncoder().encode(`${h}.${p}`);
+    const sigBuf = await globalThis.crypto.subtle.sign(
+      { name: 'ECDSA', hash: 'SHA-256' },
+      ecPair.privateKey,
+      data
+    );
+    const sig = Buffer.from(new Uint8Array(sigBuf)).toString('base64url');
+    return `${h}.${p}.${sig}`;
+  };
+
+  const validEs256Jwt = await signEs256(
+    { alg: 'ES256', typ: 'JWT', kid: 'vzaccounts-es256-1' },
+    {
+      iss: 'https://accounts.vz.gay',
+      aud: 'vzshares',
+      sub: 'vz-user-es256',
+      nonce: 'nonce-es256',
+      exp: nowSec + 300,
+    }
+  );
+  const es256Res = await verifyOidcJwtWithJwk({
+    idToken: validEs256Jwt,
+    keys: [ecPubJwk],
+    expectedIssuer: 'https://accounts.vz.gay',
+    expectedClientId: 'vzshares',
+    expectedNonce: 'nonce-es256',
+    nowSeconds: nowSec,
+  });
+  assert.equal(es256Res.ok, true);
+  if (es256Res.ok) assert.equal(es256Res.claims.sub, 'vz-user-es256');
+
+  // Tampered ES256 signature must fail
+  const tamperedEs256 = `${validEs256Jwt.slice(0, -4)}AAAA`;
+  assert.equal(
+    (
+      await verifyOidcJwtWithJwk({
+        idToken: tamperedEs256,
+        keys: [ecPubJwk],
+        expectedIssuer: 'https://accounts.vz.gay',
+        expectedClientId: 'vzshares',
+        expectedNonce: 'nonce-es256',
+        nowSeconds: nowSec,
+      })
+    ).ok,
+    false
+  );
+
+  // 2. RS256 verification + claim checks
   const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const pubJwk = { ...publicKey.export({ format: 'jwk' }), kid: 'test-k1', use: 'sig', alg: 'RS256' };
 
@@ -702,7 +767,6 @@ test('OIDC ID token verification enforces JWKS signature, issuer, audience, exp,
     return `${h}.${p}.${sig}`;
   };
 
-  const nowSec = Math.floor(Date.now() / 1000);
   const validJwt = signJwt(
     { alg: 'RS256', kid: 'test-k1', typ: 'JWT' },
     {
@@ -714,9 +778,9 @@ test('OIDC ID token verification enforces JWKS signature, issuer, audience, exp,
     }
   );
 
-  const validRes = verifyOidcJwtWithJwk({
+  const validRes = await verifyOidcJwtWithJwk({
     idToken: validJwt,
-    keys: [pubJwk],
+    keys: [ecPubJwk, pubJwk],
     expectedIssuer: 'https://accounts.vz.gay',
     expectedClientId: 'vzshares',
     expectedNonce: 'nonce-abc',
@@ -725,7 +789,7 @@ test('OIDC ID token verification enforces JWKS signature, issuer, audience, exp,
   assert.equal(validRes.ok, true);
   if (validRes.ok) assert.equal(validRes.claims.sub, 'user-42');
 
-  const badNonce = verifyOidcJwtWithJwk({
+  const badNonce = await verifyOidcJwtWithJwk({
     idToken: validJwt,
     keys: [pubJwk],
     expectedIssuer: 'https://accounts.vz.gay',
@@ -746,14 +810,16 @@ test('OIDC ID token verification enforces JWKS signature, issuer, audience, exp,
     }
   );
   assert.equal(
-    verifyOidcJwtWithJwk({
-      idToken: expiredJwt,
-      keys: [pubJwk],
-      expectedIssuer: 'https://accounts.vz.gay',
-      expectedClientId: 'vzshares',
-      expectedNonce: 'nonce-abc',
-      nowSeconds: nowSec,
-    }).ok,
+    (
+      await verifyOidcJwtWithJwk({
+        idToken: expiredJwt,
+        keys: [pubJwk],
+        expectedIssuer: 'https://accounts.vz.gay',
+        expectedClientId: 'vzshares',
+        expectedNonce: 'nonce-abc',
+        nowSeconds: nowSec,
+      })
+    ).ok,
     false
   );
 
@@ -761,14 +827,16 @@ test('OIDC ID token verification enforces JWKS signature, issuer, audience, exp,
     JSON.stringify({ iss: 'https://accounts.vz.gay', aud: 'vzshares', sub: 'u', nonce: 'n', exp: nowSec + 60 })
   ).toString('base64url')}.`;
   assert.equal(
-    verifyOidcJwtWithJwk({
-      idToken: algNoneToken,
-      keys: [pubJwk],
-      expectedIssuer: 'https://accounts.vz.gay',
-      expectedClientId: 'vzshares',
-      expectedNonce: 'n',
-      nowSeconds: nowSec,
-    }).ok,
+    (
+      await verifyOidcJwtWithJwk({
+        idToken: algNoneToken,
+        keys: [pubJwk],
+        expectedIssuer: 'https://accounts.vz.gay',
+        expectedClientId: 'vzshares',
+        expectedNonce: 'n',
+        nowSeconds: nowSec,
+      })
+    ).ok,
     false
   );
 });

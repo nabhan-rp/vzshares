@@ -1,15 +1,18 @@
 import {
   createHash,
   createHmac,
-  createPublicKey,
   randomBytes,
   timingSafeEqual,
-  verify as cryptoVerify,
-  type JsonWebKey as NodeJsonWebKey,
 } from 'node:crypto';
 import type { NextRequest } from 'next/server';
 import { cacheGetJson, cachePutJson, getCloudflareBindings } from './cf-env';
 import { buildVzAccountsAuthorizeUrl } from './shares-core';
+
+export type OidcJwk = JsonWebKey & {
+  kid?: string;
+  alg?: string;
+  use?: string;
+};
 
 export interface VzSessionUser {
   sub: string;
@@ -25,7 +28,7 @@ export const OIDC_TX_COOKIE_NAME = 'vzshares_oidc_tx';
 const gAuth = globalThis as unknown as {
   __vzSharesEphemeralSecret?: string;
   __vzUsedOidcStates?: Map<string, number>;
-  __vzJwksCache?: Map<string, { keys: Array<NodeJsonWebKey & { kid?: string; alg?: string; use?: string }>; expiresAt: number }>;
+  __vzJwksCache?: Map<string, { keys: OidcJwk[]; expiresAt: number }>;
 };
 
 function getUsedStatesMap(): Map<string, number> {
@@ -267,32 +270,44 @@ function constantTimeEquals(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
-async function fetchIssuerJwks(issuer: string) {
-  const now = Date.now();
-  const mem = getJwksMemoryCache().get(issuer);
-  if (mem && mem.expiresAt > now) {
-    return mem.keys;
+export async function fetchVzAccountsEndpoint(url: string, init?: RequestInit): Promise<Response> {
+  const { VZACCOUNTS } = getCloudflareBindings();
+  try {
+    const parsed = new URL(url);
+    if (VZACCOUNTS && parsed.hostname === 'accounts.vz.gay') {
+      return await VZACCOUNTS.fetch(url, init);
+    }
+  } catch {
+    // Fall through to standard fetch
   }
+  return await fetch(url, init);
+}
 
+async function fetchIssuerJwks(issuer: string, forceRefresh = false): Promise<OidcJwk[]> {
+  const now = Date.now();
   const kvKey = `oidc:jwks:${createHash('sha256').update(issuer).digest('hex')}`;
-  const cachedKv = await cacheGetJson<{ keys: Array<NodeJsonWebKey & { kid?: string; alg?: string; use?: string }> }>(kvKey);
-  if (cachedKv?.keys?.length) {
-    getJwksMemoryCache().set(issuer, { keys: cachedKv.keys, expiresAt: now + 10 * 60_000 });
-    return cachedKv.keys;
+
+  if (!forceRefresh) {
+    const mem = getJwksMemoryCache().get(issuer);
+    if (mem && mem.expiresAt > now) {
+      return mem.keys;
+    }
+
+    const cachedKv = await cacheGetJson<{ keys: OidcJwk[] }>(kvKey);
+    if (cachedKv?.keys?.length) {
+      getJwksMemoryCache().set(issuer, { keys: cachedKv.keys, expiresAt: now + 10 * 60_000 });
+      return cachedKv.keys;
+    }
   }
 
   const jwksUrl = `${issuer}/.well-known/jwks.json`;
-  const { VZACCOUNTS } = getCloudflareBindings();
-  const res =
-    VZACCOUNTS && issuer.includes('accounts.vz.gay')
-      ? await VZACCOUNTS.fetch(jwksUrl, { signal: AbortSignal.timeout(8_000) })
-      : await fetch(jwksUrl, { signal: AbortSignal.timeout(8_000) });
+  const res = await fetchVzAccountsEndpoint(jwksUrl, { signal: AbortSignal.timeout(8_000) });
 
   if (!res.ok) {
     throw new Error(`JWKS HTTP ${res.status}`);
   }
   const data = (await res.json()) as {
-    keys?: Array<NodeJsonWebKey & { kid?: string; alg?: string; use?: string }>;
+    keys?: OidcJwk[];
   };
   const keys = Array.isArray(data.keys) ? data.keys : [];
   if (keys.length === 0) {
@@ -304,14 +319,67 @@ async function fetchIssuerJwks(issuer: string) {
   return keys;
 }
 
-export function verifyOidcJwtWithJwk(params: {
+interface WebCryptoJwtSpec {
+  kty: 'EC' | 'RSA';
+  importAlg: EcKeyImportParams | RsaHashedImportParams;
+  verifyAlg: EcdsaParams | AlgorithmIdentifier;
+  expectedCurve?: 'P-256' | 'P-384';
+}
+
+const WEB_CRYPTO_JWT_ALGS: Record<string, WebCryptoJwtSpec> = {
+  ES256: {
+    kty: 'EC',
+    expectedCurve: 'P-256',
+    importAlg: { name: 'ECDSA', namedCurve: 'P-256' },
+    verifyAlg: { name: 'ECDSA', hash: { name: 'SHA-256' } },
+  },
+  ES384: {
+    kty: 'EC',
+    expectedCurve: 'P-384',
+    importAlg: { name: 'ECDSA', namedCurve: 'P-384' },
+    verifyAlg: { name: 'ECDSA', hash: { name: 'SHA-384' } },
+  },
+  RS256: {
+    kty: 'RSA',
+    importAlg: { name: 'RSASSA-PKCS1-v1_5', hash: { name: 'SHA-256' } },
+    verifyAlg: { name: 'RSASSA-PKCS1-v1_5' },
+  },
+  RS384: {
+    kty: 'RSA',
+    importAlg: { name: 'RSASSA-PKCS1-v1_5', hash: { name: 'SHA-384' } },
+    verifyAlg: { name: 'RSASSA-PKCS1-v1_5' },
+  },
+  RS512: {
+    kty: 'RSA',
+    importAlg: { name: 'RSASSA-PKCS1-v1_5', hash: { name: 'SHA-512' } },
+    verifyAlg: { name: 'RSASSA-PKCS1-v1_5' },
+  },
+};
+
+function sanitizePublicJwkForWebCrypto(jwk: OidcJwk): JsonWebKey {
+  const clean: JsonWebKey = {
+    kty: jwk.kty,
+  };
+  if (jwk.crv) clean.crv = jwk.crv;
+  if (jwk.x) clean.x = jwk.x;
+  if (jwk.y) clean.y = jwk.y;
+  if (jwk.n) clean.n = jwk.n;
+  if (jwk.e) clean.e = jwk.e;
+  if (jwk.use) clean.use = jwk.use;
+  if (jwk.alg) clean.alg = jwk.alg;
+  if (Array.isArray(jwk.key_ops)) clean.key_ops = jwk.key_ops;
+  if (typeof jwk.ext === 'boolean') clean.ext = jwk.ext;
+  return clean;
+}
+
+export async function verifyOidcJwtWithJwk(params: {
   idToken: string;
-  keys: Array<NodeJsonWebKey & { kid?: string; alg?: string; use?: string }>;
+  keys: OidcJwk[];
   expectedIssuer: string;
   expectedClientId: string;
   expectedNonce: string;
   nowSeconds?: number;
-}): { ok: true; claims: VerifiedIdTokenClaims } | { ok: false; reason: string } {
+}): Promise<{ ok: true; claims: VerifiedIdTokenClaims } | { ok: false; reason: string; keyMismatch?: boolean }> {
   const parts = params.idToken.split('.');
   if (parts.length !== 3) {
     return { ok: false, reason: 'Format JWT tidak valid.' };
@@ -327,39 +395,46 @@ export function verifyOidcJwtWithJwk(params: {
     return { ok: false, reason: 'Payload JWT gagal didekode.' };
   }
 
-  const algMap: Record<string, string> = {
-    RS256: 'RSA-SHA256',
-    RS384: 'RSA-SHA384',
-    RS512: 'RSA-SHA512',
-    ES256: 'sha256',
-    ES384: 'sha384',
-  };
-  const nodeAlg = header.alg ? algMap[header.alg] : undefined;
-  if (!nodeAlg) {
+  const spec = header.alg ? WEB_CRYPTO_JWT_ALGS[header.alg] : undefined;
+  if (!spec) {
     return { ok: false, reason: 'Algoritma tanda tangan JWT tidak diizinkan.' };
   }
 
   const candidateKeys = params.keys.filter((k) => {
     if (k.use && k.use !== 'sig') return false;
+    if (k.kty !== spec.kty) return false;
+    if (spec.expectedCurve && k.crv && k.crv !== spec.expectedCurve) return false;
     if (header.kid && k.kid) return k.kid === header.kid;
     return true;
   });
 
   if (candidateKeys.length === 0) {
-    return { ok: false, reason: 'Kunci JWKS yang cocok tidak ditemukan.' };
+    return { ok: false, reason: 'Kunci JWKS yang cocok tidak ditemukan.', keyMismatch: true };
   }
 
-  const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, 'utf8');
-  const signature = Buffer.from(sigB64, 'base64url');
-  let sigValid = false;
+  const signingBuf = Buffer.from(`${headerB64}.${payloadB64}`, 'utf8');
+  const signatureBuf = Buffer.from(sigB64, 'base64url');
+  const signingBytes = new Uint8Array(signingBuf.buffer, signingBuf.byteOffset, signingBuf.byteLength);
+  const signatureBytes = new Uint8Array(signatureBuf.buffer, signatureBuf.byteOffset, signatureBuf.byteLength);
 
+  // Use native Web Crypto API (crypto.subtle) which natively handles IEEE-P1363 ECDSA
+  // and RSASSA-PKCS1-v1_5 identically in Cloudflare Workers (workerd) and Node.js.
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) {
+    return { ok: false, reason: 'Web Crypto API tidak tersedia di runtime.' };
+  }
+
+  let sigValid = false;
   for (const jwk of candidateKeys) {
     try {
-      const publicKey = createPublicKey({ key: jwk, format: 'jwk' });
-      const verified =
-        header.alg?.startsWith('ES')
-          ? cryptoVerify(nodeAlg, signingInput, { key: publicKey, dsaEncoding: 'ieee-p1363' }, signature)
-          : cryptoVerify(nodeAlg, signingInput, publicKey, signature);
+      const cryptoKey = await subtle.importKey(
+        'jwk',
+        sanitizePublicJwkForWebCrypto(jwk),
+        spec.importAlg,
+        false,
+        ['verify']
+      );
+      const verified = await subtle.verify(spec.verifyAlg, cryptoKey, signatureBytes, signingBytes);
       if (verified) {
         sigValid = true;
         break;
@@ -370,7 +445,7 @@ export function verifyOidcJwtWithJwk(params: {
   }
 
   if (!sigValid) {
-    return { ok: false, reason: 'Tanda tangan ID token tidak valid.' };
+    return { ok: false, reason: 'Tanda tangan ID token tidak valid.', keyMismatch: true };
   }
 
   const normIss = (claims.iss || '').replace(/\/+$/, '');
@@ -406,10 +481,24 @@ export async function verifyOidcIdTokenAndNonce(params: {
   clientId: string;
   expectedNonce: string;
 }) {
-  const keys = await fetchIssuerJwks(params.issuer);
-  return verifyOidcJwtWithJwk({
+  const keys = await fetchIssuerJwks(params.issuer, false);
+  const firstAttempt = await verifyOidcJwtWithJwk({
     idToken: params.idToken,
     keys,
+    expectedIssuer: params.issuer,
+    expectedClientId: params.clientId,
+    expectedNonce: params.expectedNonce,
+  });
+
+  if (firstAttempt.ok || !firstAttempt.keyMismatch) {
+    return firstAttempt;
+  }
+
+  // Retry once against freshly fetched JWKS in case issuer rotated signing keys
+  const freshKeys = await fetchIssuerJwks(params.issuer, true);
+  return await verifyOidcJwtWithJwk({
+    idToken: params.idToken,
+    keys: freshKeys,
     expectedIssuer: params.issuer,
     expectedClientId: params.clientId,
     expectedNonce: params.expectedNonce,
