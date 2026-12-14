@@ -1,6 +1,5 @@
-const CACHE_VERSION = 'vzshares-pwa-v1';
+const CACHE_VERSION = 'vzshares-pwa-v3';
 const STATIC_CACHE = `${CACHE_VERSION}-static`;
-const PAGE_CACHE = `${CACHE_VERSION}-pages`;
 
 const PRECACHE_ASSETS = [
   '/offline',
@@ -11,6 +10,22 @@ const PRECACHE_ASSETS = [
   '/pwa-maskable-512x512.png',
   '/apple-touch-icon.png',
 ];
+
+function isDevOrPreviewHost(hostname) {
+  return (
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname.endsWith('.run.app') ||
+    hostname.endsWith('.local')
+  );
+}
+
+// Only cache hashed Next.js production chunks so unhashed dev bundles never cause hydration mismatches
+function isImmutableHashedNextAsset(pathname) {
+  if (!pathname.startsWith('/_next/static/')) return false;
+  if (pathname.includes('/webpack/') || pathname.includes('hot-update')) return false;
+  return /-[a-f0-9]{8,}\.[a-z0-9]+$/i.test(pathname) || pathname.startsWith('/_next/static/media/');
+}
 
 function openShareDb() {
   return new Promise((resolve, reject) => {
@@ -44,6 +59,10 @@ async function saveIncomingShare(payload) {
 }
 
 self.addEventListener('install', (event) => {
+  if (isDevOrPreviewHost(self.location.hostname)) {
+    event.waitUntil(self.skipWaiting());
+    return;
+  }
   event.waitUntil(
     caches
       .open(STATIC_CACHE)
@@ -54,13 +73,35 @@ self.addEventListener('install', (event) => {
 });
 
 self.addEventListener('activate', (event) => {
+  const isDev = isDevOrPreviewHost(self.location.hostname);
+  if (isDev) {
+    event.waitUntil(
+      (async () => {
+        const keys = await caches.keys();
+        const hadStaleCaches = keys.length > 0;
+        await Promise.all(keys.map((k) => caches.delete(k)));
+        await self.registration.unregister().catch(() => {});
+        if (hadStaleCaches) {
+          const clients = await self.clients.matchAll({
+            type: 'window',
+            includeUncontrolled: true,
+          });
+          await Promise.all(
+            clients.map((client) => ('navigate' in client ? client.navigate(client.url) : null))
+          ).catch(() => {});
+        }
+      })()
+    );
+    return;
+  }
+
   event.waitUntil(
     caches
       .keys()
       .then((keys) =>
         Promise.all(
           keys
-            .filter((k) => k.startsWith('vzshares-pwa-') && k !== STATIC_CACHE && k !== PAGE_CACHE)
+            .filter((k) => k.startsWith('vzshares-pwa-') && k !== STATIC_CACHE)
             .map((k) => caches.delete(k))
         )
       )
@@ -113,6 +154,11 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Never intercept or cache assets/pages on dev or preview hosts
+  if (isDevOrPreviewHost(reqUrl.hostname)) {
+    return;
+  }
+
   // Intercept Android/Desktop OS Share Target multipart POST
   if (request.method === 'POST' && reqUrl.pathname === '/share-target') {
     event.respondWith(handleShareTargetPost(request));
@@ -128,11 +174,8 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Static immutable build assets & PWA icons: Cache-First
-  if (
-    reqUrl.pathname.startsWith('/_next/static/') ||
-    PRECACHE_ASSETS.includes(reqUrl.pathname)
-  ) {
+  // Only cache immutable hashed Next.js production chunks and static PWA icons
+  if (isImmutableHashedNextAsset(reqUrl.pathname) || PRECACHE_ASSETS.includes(reqUrl.pathname)) {
     event.respondWith(
       caches.open(STATIC_CACHE).then(async (cache) => {
         const cached = await cache.match(request);
@@ -147,28 +190,15 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Navigation requests: Network-First with Offline App Shell fallback
+  // Navigation requests: always fetch fresh HTML from network; only fall back to /offline when offline
+  // (avoids serving stale cached SSR HTML referencing old chunk hashes after a new Cloudflare deploy)
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request)
-        .then((response) => {
-          if (response && response.ok && reqUrl.pathname !== '/share-target') {
-            const copy = response.clone();
-            caches
-              .open(PAGE_CACHE)
-              .then((cache) => cache.put(request, copy))
-              .catch(() => {});
-          }
-          return response;
-        })
-        .catch(async () => {
-          const pageCache = await caches.open(PAGE_CACHE);
-          const cachedPage = await pageCache.match(request);
-          if (cachedPage) return cachedPage;
-          const staticCache = await caches.open(STATIC_CACHE);
-          const offlineFallback = await staticCache.match('/offline');
-          return offlineFallback || Response.error();
-        })
+      fetch(request).catch(async () => {
+        const staticCache = await caches.open(STATIC_CACHE);
+        const offlineFallback = await staticCache.match('/offline');
+        return offlineFallback || Response.error();
+      })
     );
   }
 });

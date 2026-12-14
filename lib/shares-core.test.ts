@@ -967,3 +967,92 @@ test('Deterministic WIB date/time and integer formatters match across locales/ti
   assert.equal(formatInteger(418, 'id'), '418');
 });
 
+test('Upload transfer telemetry computes smoothed speed, remaining bytes, ETA, and per-host aggregate progress accurately', async () => {
+  const {
+    buildAggregateTransferSnapshot,
+    computeSpeedAndEta,
+    createInitialHostTelemetryList,
+    formatEtaDuration,
+    formatTransferByteSummary,
+    formatTransferSpeed,
+  } = await import('./upload-telemetry');
+
+  // 1. Speed & ETA calculation (10 MiB uploaded out of 40 MiB in 2 seconds = 5 MiB/s, 30 MiB left -> 6s ETA)
+  const tenMiB = 10 * 1024 * 1024;
+  const fortyMiB = 40 * 1024 * 1024;
+  const speed = computeSpeedAndEta({
+    loadedBytes: tenMiB,
+    totalBytes: fortyMiB,
+    elapsedMs: 2000,
+  });
+  assert.equal(speed.loadedBytes, tenMiB);
+  assert.equal(speed.remainingBytes, 30 * 1024 * 1024);
+  assert.equal(speed.percent, 25);
+  assert.equal(speed.bytesPerSecond, 5 * 1024 * 1024);
+  assert.equal(speed.etaSeconds, 6);
+
+  // 2. Formatting helpers (ID & EN)
+  assert.equal(formatTransferSpeed(5 * 1024 * 1024), '5.00 MB/s');
+  assert.equal(formatTransferSpeed(640 * 1024), '640 KB/s');
+  assert.equal(formatTransferSpeed(null), '—');
+  assert.equal(formatEtaDuration(14, 'id'), '~14 dtk');
+  assert.equal(formatEtaDuration(135, 'id'), '~2 mnt 15 dtk');
+  assert.equal(formatEtaDuration(135, 'en'), '~2m 15s');
+  assert.equal(formatEtaDuration(0, 'id'), 'Selesai');
+  assert.equal(formatEtaDuration(null, 'id'), 'Menghitung...');
+
+  const summary = formatTransferByteSummary(tenMiB, fortyMiB, 'id');
+  assert.equal(summary.transferredLabel, '10.0 MB / 40.0 MB');
+  assert.equal(summary.remainingLabel, 'Sisa 30.0 MB');
+  assert.equal(summary.percentLabel, '25%');
+
+  // 3. Aggregate snapshot: 1 direct host + 2 shared relay hosts count relay stream once for real bandwidth
+  const hosts = createInitialHostTelemetryList({
+    selectedHostIds: ['vzfiles', 'catbox', 'tmpfiles'],
+    directBrowserHostIds: ['vzfiles'],
+    defaultRelayRoute: 'direct_server',
+    hostNameResolver: (id) => ({ vzfiles: 'VZ Files', catbox: 'Catbox', tmpfiles: 'TmpFiles' })[id] || id,
+    fileSizeBytes: twentyMiB(),
+  });
+  function twentyMiB() {
+    return 20 * 1024 * 1024;
+  }
+  hosts[0] = {
+    ...hosts[0],
+    status: 'uploading',
+    loadedBytes: tenMiB,
+    remainingBytes: tenMiB,
+    percent: 50,
+    bytesPerSecond: 2 * 1024 * 1024,
+    etaSeconds: 5,
+  };
+  hosts[1] = {
+    ...hosts[1],
+    status: 'uploading',
+    loadedBytes: 5 * 1024 * 1024,
+    remainingBytes: 15 * 1024 * 1024,
+    percent: 25,
+    bytesPerSecond: 1 * 1024 * 1024,
+    etaSeconds: 15,
+  };
+  hosts[2] = {
+    ...hosts[2],
+    status: 'uploading',
+    loadedBytes: 5 * 1024 * 1024,
+    remainingBytes: 15 * 1024 * 1024,
+    percent: 25,
+    bytesPerSecond: 1 * 1024 * 1024,
+    etaSeconds: 15,
+  };
+
+  const snap = buildAggregateTransferSnapshot(hosts);
+  assert.equal(snap.totalBytes, fortyMiB);
+  assert.equal(snap.loadedBytes, 15 * 1024 * 1024);
+  assert.equal(snap.remainingBytes, 25 * 1024 * 1024);
+  assert.equal(snap.bytesPerSecond, 3 * 1024 * 1024);
+  assert.deepEqual(snap.activeHostNames, ['VZ Files', 'Catbox', 'TmpFiles']);
+  assert.equal(snap.totalHostCount, 3);
+  assert.ok(snap.etaSeconds && snap.etaSeconds >= 8 && snap.etaSeconds <= 10);
+});
+
+

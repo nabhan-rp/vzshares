@@ -118,6 +118,8 @@ export const metadata: Metadata = {
   },
 };
 
+const DEV_SW_CLEANUP_SCRIPT = `(function(){try{var h=location.hostname;var d=h==='localhost'||h==='127.0.0.1'||h.endsWith('.run.app')||h.endsWith('.local');var f=false;try{f=window.self!==window.top;}catch(_){f=true;}if((d||f)&&'serviceWorker'in navigator){navigator.serviceWorker.getRegistrations().then(function(regs){if(!regs||!regs.length)return;Promise.all(regs.map(function(r){return r.unregister();})).then(function(){if(typeof caches!=='undefined'){return caches.keys().then(function(ks){return Promise.all(ks.filter(function(k){return k.indexOf('vzshares-pwa-')===0;}).map(function(k){return caches.delete(k);}));});}}).finally(function(){try{if(!sessionStorage.getItem('vzshares_sw_purged_v3')){sessionStorage.setItem('vzshares_sw_purged_v3','1');location.reload();}}catch(_){}});});}}catch(_){}})();`;
+
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   const rootJsonLd = buildRootJsonLdGraph();
 
@@ -135,6 +137,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           type="application/ld+json"
           dangerouslySetInnerHTML={{ __html: JSON.stringify(rootJsonLd) }}
         />
+        <script dangerouslySetInnerHTML={{ __html: DEV_SW_CLEANUP_SCRIPT }} />
         <AppProviders>
           <SiteHeader />
           <main className="flex-1">{children}</main>

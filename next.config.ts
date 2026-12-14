@@ -12,6 +12,7 @@ const isSandboxEnv =
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
+  allowedDevOrigins: ['*.run.app', 'localhost', '127.0.0.1'],
   eslint: {
     ignoreDuringBuilds: true,
   },

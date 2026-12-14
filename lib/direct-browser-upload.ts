@@ -13,6 +13,15 @@
  * can gracefully fall back to server relay / chunked transit when within transit size limits.
  */
 
+export interface DirectUploadProgressEvent {
+  loadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  partIndex?: number;
+  totalParts?: number;
+  phase?: 'init' | 'uploading' | 'finalizing';
+}
+
 export interface DirectBrowserUploadResult {
   hostId: string;
   hostName: string;
@@ -79,13 +88,18 @@ async function uploadVikingMultipartDirect(params: {
   baseEndpoint: string; // e.g. 'https://files.vz.gay/api/viking' or 'https://vikingfile.com/api'
   file: File;
   apiKey?: string;
-  onProgress?: (pct: number) => void;
+  onProgress?: (ev: DirectUploadProgressEvent) => void;
   signal?: AbortSignal;
 }): Promise<string> {
   const isVzFiles = params.baseEndpoint.includes('files.vz.gay');
-  const initUrl = isVzFiles
-    ? `${params.baseEndpoint}/get-upload-url`
-    : `${params.baseEndpoint}/get-upload-url`;
+  const initUrl = `${params.baseEndpoint}/get-upload-url`;
+
+  params.onProgress?.({
+    loadedBytes: 0,
+    totalBytes: params.file.size,
+    percent: 0,
+    phase: 'init',
+  });
 
   const initBody = new FormData();
   initBody.append('size', String(params.file.size));
@@ -111,11 +125,12 @@ async function uploadVikingMultipartDirect(params: {
     throw new Error('Respons presigned multipart tidak lengkap');
   }
 
-  const partSize = initData.partSize || Math.ceil(params.file.size / initData.urls.length);
+  const totalParts = initData.urls.length;
+  const partSize = initData.partSize || Math.ceil(params.file.size / totalParts);
   const completedParts: Array<{ partNumber: number; etag: string }> = [];
   let completedBytes = 0;
 
-  for (let i = 0; i < initData.urls.length; i += 1) {
+  for (let i = 0; i < totalParts; i += 1) {
     const start = i * partSize;
     const end = Math.min(params.file.size, start + partSize);
     const chunk = params.file.slice(start, end);
@@ -127,7 +142,15 @@ async function uploadVikingMultipartDirect(params: {
       signal: params.signal,
       onProgress: (loaded) => {
         if (params.onProgress && params.file.size > 0) {
-          params.onProgress(Math.min(98, Math.round(((completedBytes + loaded) / params.file.size) * 100)));
+          const totalLoaded = Math.min(params.file.size, completedBytes + loaded);
+          params.onProgress({
+            loadedBytes: totalLoaded,
+            totalBytes: params.file.size,
+            percent: Math.min(98, Math.round((totalLoaded / params.file.size) * 100)),
+            partIndex: i + 1,
+            totalParts,
+            phase: 'uploading',
+          });
         }
       },
     });
@@ -141,6 +164,15 @@ async function uploadVikingMultipartDirect(params: {
       etag: (putRes.etag || `"part-${i + 1}"`).replace(/^"+|"+$/g, ''),
     });
   }
+
+  params.onProgress?.({
+    loadedBytes: params.file.size,
+    totalBytes: params.file.size,
+    percent: 99,
+    partIndex: totalParts,
+    totalParts,
+    phase: 'finalizing',
+  });
 
   const completeForm = new FormData();
   completeForm.append('key', initData.key);
@@ -161,7 +193,14 @@ async function uploadVikingMultipartDirect(params: {
   if (!doneRes.ok || (!doneJson?.url && !doneJson?.hash)) {
     throw new Error(`HTTP ${doneRes.status}`);
   }
-  if (params.onProgress) params.onProgress(100);
+  params.onProgress?.({
+    loadedBytes: params.file.size,
+    totalBytes: params.file.size,
+    percent: 100,
+    partIndex: totalParts,
+    totalParts,
+    phase: 'finalizing',
+  });
   if (isVzFiles && doneJson.hash) {
     return `https://files.vz.gay/?f=${encodeURIComponent(doneJson.hash)}`;
   }
@@ -173,10 +212,25 @@ export async function uploadDirectFromBrowser(params: {
   hostName: string;
   file: File;
   apiKey?: string;
-  onProgress?: (pct: number) => void;
+  onProgress?: (ev: DirectUploadProgressEvent) => void;
   signal?: AbortSignal;
 }): Promise<DirectBrowserUploadResult> {
   const startedAt = Date.now();
+  const emitLinearProgress = (loaded: number, total: number) => {
+    if (!params.onProgress) return;
+    const effectiveTotal = params.file.size > 0 ? params.file.size : total;
+    const scaledLoaded =
+      total > 0 && params.file.size > 0
+        ? Math.min(params.file.size, Math.round((loaded / total) * params.file.size))
+        : loaded;
+    params.onProgress({
+      loadedBytes: scaledLoaded,
+      totalBytes: effectiveTotal,
+      percent: effectiveTotal > 0 ? Math.min(99, Math.round((scaledLoaded / effectiveTotal) * 100)) : 0,
+      phase: 'uploading',
+    });
+  };
+
   try {
     let url: string | null = null;
 
@@ -197,6 +251,7 @@ export async function uploadDirectFromBrowser(params: {
         signal: params.signal,
       });
     } else if (params.hostId === 'gofile') {
+      params.onProgress?.({ loadedBytes: 0, totalBytes: params.file.size, percent: 0, phase: 'init' });
       const srvRes = await fetch('https://api.gofile.io/servers', { signal: params.signal });
       const srvJson = (await srvRes.json()) as { data?: { servers?: Array<{ name?: string }> } };
       const srvName = srvJson?.data?.servers?.[0]?.name || 'store1';
@@ -210,9 +265,7 @@ export async function uploadDirectFromBrowser(params: {
         body: form,
         headers,
         signal: params.signal,
-        onProgress: (loaded, total) => {
-          if (params.onProgress && total > 0) params.onProgress(Math.round((loaded / total) * 100));
-        },
+        onProgress: emitLinearProgress,
       });
       const data = JSON.parse(res.responseText || '{}') as { data?: { downloadPage?: string } };
       if (res.status >= 200 && res.status < 300 && data?.data?.downloadPage) {
@@ -231,9 +284,7 @@ export async function uploadDirectFromBrowser(params: {
         body: params.file,
         headers,
         signal: params.signal,
-        onProgress: (loaded, total) => {
-          if (params.onProgress && total > 0) params.onProgress(Math.round((loaded / total) * 100));
-        },
+        onProgress: emitLinearProgress,
       });
       const data = JSON.parse(res.responseText || '{}') as { id?: string; message?: string };
       if (res.status >= 200 && res.status < 300 && data?.id) {
@@ -250,9 +301,7 @@ export async function uploadDirectFromBrowser(params: {
         body: params.file,
         headers,
         signal: params.signal,
-        onProgress: (loaded, total) => {
-          if (params.onProgress && total > 0) params.onProgress(Math.round((loaded / total) * 100));
-        },
+        onProgress: emitLinearProgress,
       });
       const data = JSON.parse(res.responseText || '{}') as { data?: { id?: string } };
       if (res.status >= 200 && res.status < 300 && data?.data?.id) {
@@ -269,9 +318,7 @@ export async function uploadDirectFromBrowser(params: {
         body: params.file,
         headers: { 'Content-Type': 'application/octet-stream' },
         signal: params.signal,
-        onProgress: (loaded, total) => {
-          if (params.onProgress && total > 0) params.onProgress(Math.round((loaded / total) * 100));
-        },
+        onProgress: emitLinearProgress,
       });
       if (res.status >= 200 && res.status < 300) {
         url = targetUrl;
@@ -290,6 +337,12 @@ export async function uploadDirectFromBrowser(params: {
     }
 
     if (!url) throw new Error('Endpoint tidak mengembalikan tautan unduhan');
+    params.onProgress?.({
+      loadedBytes: params.file.size,
+      totalBytes: params.file.size,
+      percent: 100,
+      phase: 'finalizing',
+    });
     return {
       hostId: params.hostId,
       hostName: params.hostName,

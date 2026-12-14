@@ -46,6 +46,13 @@ import {
   R2_TRANSIT_MAX_BYTES,
   type AdaptiveDeviceHints,
 } from '@/lib/upload-router';
+import {
+  buildAggregateTransferSnapshot,
+  computeSpeedAndEta,
+  createInitialHostTelemetryList,
+  sendBrowserUploadXhr,
+  type HostUploadTelemetry,
+} from '@/lib/upload-telemetry';
 import { parseAndValidateVzEcosystemUrl } from '@/lib/vz-desk-url-ingest';
 import {
   analyzeVzMirrorExtensionCompatibility,
@@ -58,6 +65,7 @@ import {
 } from '@/lib/vz-package-guard';
 import { useApp } from './AppProviders';
 import { MirrorPickerModal } from './MirrorPickerModal';
+import { UploadProgressPanel } from './UploadProgressPanel';
 import { VzPackageGuardBanner } from './VzPackageGuardBanner';
 
 interface UploadOutcome {
@@ -95,7 +103,6 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
     UPLOAD_PROFILES[0].hostIds
   );
   const [pickerModalOpen, setPickerModalOpen] = useState(false);
-  const [storageAvailableBytes, setStorageAvailableBytes] = useState<number | null>(null);
   const [vzInspecting, setVzInspecting] = useState(false);
   const [vzInspection, setVzInspection] = useState<VzPackageInspectionResult | null>(null);
   const [wrapVzZipManualOverride, setWrapVzZipManualOverride] = useState<boolean | null>(null);
@@ -140,13 +147,23 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
   const [submitting, setSubmitting] = useState(false);
   const [uploadProgressPct, setUploadProgressPct] = useState<number | null>(null);
   const [uploadStageText, setUploadStageText] = useState<string | null>(null);
+  const [hostTelemetries, setHostTelemetries] = useState<HostUploadTelemetry[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [createdBundle, setCreatedBundle] = useState<PublicShareBundle | null>(null);
   const [uploadOutcomes, setUploadOutcomes] = useState<UploadOutcome[] | null>(null);
   const [exportFormat, setExportFormat] = useState<ExportFormat>('bundle');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const hostTelemetriesRef = useRef<HostUploadTelemetry[]>([]);
 
   const [savedApiKeys, setSavedApiKeys] = useState<Record<string, string>>({});
+
+  const [deviceHints, setDeviceHints] = useState<AdaptiveDeviceHints>({
+    deviceMemoryGb: null,
+    hardwareConcurrency: null,
+    viewportWidth: null,
+    userAgent: '',
+    storageAvailableBytes: null,
+  });
 
   useEffect(() => {
     let active = true;
@@ -158,6 +175,19 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
       } catch {
         // ignore
       }
+
+      const nav =
+        typeof navigator !== 'undefined'
+          ? (navigator as Navigator & { deviceMemory?: number })
+          : undefined;
+      setDeviceHints((prev) => ({
+        ...prev,
+        deviceMemoryGb: typeof nav?.deviceMemory === 'number' ? nav.deviceMemory : null,
+        hardwareConcurrency:
+          typeof nav?.hardwareConcurrency === 'number' ? nav.hardwareConcurrency : null,
+        viewportWidth: typeof window !== 'undefined' ? window.innerWidth : null,
+        userAgent: typeof nav?.userAgent === 'string' ? nav.userAgent : '',
+      }));
     });
 
     if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
@@ -166,7 +196,8 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
         .then((est) => {
           if (!active) return;
           if (typeof est.quota === 'number' && typeof est.usage === 'number') {
-            setStorageAvailableBytes(Math.max(0, est.quota - est.usage));
+            const avail = Math.max(0, est.quota - est.usage);
+            setDeviceHints((prev) => ({ ...prev, storageAvailableBytes: avail }));
           }
         })
         .catch(() => {
@@ -178,11 +209,6 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
       active = false;
     };
   }, []);
-
-  const deviceHints = useMemo<AdaptiveDeviceHints>(
-    () => ({ storageAvailableBytes }),
-    [storageAvailableBytes]
-  );
 
   const vzMirrorCompat = useMemo(
     () => analyzeVzMirrorExtensionCompatibility(selectedHostIds),
@@ -705,6 +731,20 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
     }
   };
 
+  const updateHostTelemetry = (
+    hostIds: string[],
+    updater: (prev: HostUploadTelemetry) => HostUploadTelemetry
+  ) => {
+    const idSet = new Set(hostIds);
+    const next = hostTelemetriesRef.current.map((item) =>
+      idSet.has(item.hostId) ? updater(item) : item
+    );
+    hostTelemetriesRef.current = next;
+    setHostTelemetries(next);
+    const snap = buildAggregateTransferSnapshot(next);
+    setUploadProgressPct(snap.percent);
+  };
+
   async function runChunkedTransitForHosts(params: {
     file: File;
     hostIds: string[];
@@ -717,7 +757,16 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
     error?: string;
   }> {
     const totalChunks = Math.ceil(params.file.size / params.chunkSize);
-    setUploadStageText(t('Menyiapkan unggahan bertahap...', 'Preparing chunked upload...'));
+    const hostLabels = params.hostIds.map((id) => HOST_MAP[id]?.name ?? id);
+    const targetNamesPreview =
+      hostLabels.slice(0, 3).join(', ') + (hostLabels.length > 3 ? ` +${hostLabels.length - 3}` : '');
+
+    setUploadStageText(
+      t(
+        `Menyiapkan transit bertahap untuk ${targetNamesPreview}...`,
+        `Preparing chunked transit for ${targetNamesPreview}...`
+      )
+    );
 
     const initRes = await fetch('/api/v1/uploads/transit', {
       method: 'POST',
@@ -751,6 +800,21 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
     const effectiveTotal = initData.totalChunks || totalChunks;
     activeTransitUploadIdRef.current = uploadId;
 
+    const transitStartedAt = Date.now();
+    let lastSampleAt = transitStartedAt;
+    let lastSampleBytes = 0;
+    let smoothedBps: number | null = null;
+    let completedBytes = 0;
+
+    updateHostTelemetry(params.hostIds, (h) => ({
+      ...h,
+      route: 'r2_multipart_transit',
+      status: 'uploading',
+      startedAtMs: transitStartedAt,
+      totalParts: effectiveTotal,
+      partIndex: 1,
+    }));
+
     try {
       for (let i = 0; i < effectiveTotal; i += 1) {
         if (params.signal.aborted) {
@@ -759,18 +823,54 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
         const start = i * effectiveChunkSize;
         const slice = params.file.slice(start, Math.min(params.file.size, start + effectiveChunkSize));
 
+        setUploadStageText(
+          t(
+            `Mengunggah bagian ${i + 1}/${effectiveTotal} untuk ${targetNamesPreview}...`,
+            `Uploading part ${i + 1}/${effectiveTotal} for ${targetNamesPreview}...`
+          )
+        );
+
         // 1 automatic retry per chunk to tolerate transient network hiccups
         let putOk = false;
         for (let attempt = 0; attempt < 2; attempt += 1) {
-          const putRes = await fetch(
-            `/api/v1/uploads/transit?uploadId=${encodeURIComponent(uploadId)}&chunkIndex=${i}`,
-            {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/octet-stream' },
-              body: slice,
-              signal: params.signal,
-            }
-          );
+          const putRes = await sendBrowserUploadXhr({
+            method: 'PUT',
+            url: `/api/v1/uploads/transit?uploadId=${encodeURIComponent(uploadId)}&chunkIndex=${i}`,
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: slice,
+            signal: params.signal,
+            onProgress: (chunkLoaded) => {
+              const now = Date.now();
+              const loadedBytes = Math.min(params.file.size, completedBytes + chunkLoaded);
+              const deltaMs = now - lastSampleAt;
+              const deltaBytes = loadedBytes - lastSampleBytes;
+              const stats = computeSpeedAndEta({
+                loadedBytes,
+                totalBytes: params.file.size,
+                elapsedMs: now - transitStartedAt,
+                deltaBytes: deltaMs >= 180 ? deltaBytes : undefined,
+                deltaMs: deltaMs >= 180 ? deltaMs : undefined,
+                previousBps: smoothedBps,
+              });
+              if (deltaMs >= 180) {
+                lastSampleAt = now;
+                lastSampleBytes = loadedBytes;
+                smoothedBps = stats.bytesPerSecond;
+              }
+              updateHostTelemetry(params.hostIds, (h) => ({
+                ...h,
+                status: 'uploading',
+                loadedBytes: stats.loadedBytes,
+                totalBytes: stats.totalBytes,
+                remainingBytes: stats.remainingBytes,
+                percent: Math.min(95, stats.percent),
+                bytesPerSecond: stats.bytesPerSecond,
+                etaSeconds: stats.etaSeconds,
+                partIndex: i + 1,
+                totalParts: effectiveTotal,
+              }));
+            },
+          });
           if (putRes.ok) {
             putOk = true;
             break;
@@ -782,6 +882,14 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
           await fetch(`/api/v1/uploads/transit?uploadId=${encodeURIComponent(uploadId)}`, {
             method: 'DELETE',
           }).catch(() => {});
+          updateHostTelemetry(params.hostIds, (h) => ({
+            ...h,
+            status: 'failed',
+            error: t(
+              `Gagal pada bagian ${i + 1}/${effectiveTotal}`,
+              `Failed on part ${i + 1}/${effectiveTotal}`
+            ),
+          }));
           return {
             outcomes: [],
             error: t(
@@ -791,17 +899,45 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
           };
         }
 
-        const pct = Math.round(((i + 1) / effectiveTotal) * 88);
-        setUploadProgressPct(pct);
-        setUploadStageText(
-          t(
-            `Mengunggah bagian ${i + 1}/${effectiveTotal} (${pct}%)...`,
-            `Uploading part ${i + 1}/${effectiveTotal} (${pct}%)...`
-          )
-        );
+        completedBytes = Math.min(params.file.size, completedBytes + slice.size);
+        const now = Date.now();
+        const stats = computeSpeedAndEta({
+          loadedBytes: completedBytes,
+          totalBytes: params.file.size,
+          elapsedMs: now - transitStartedAt,
+          previousBps: smoothedBps,
+        });
+        smoothedBps = stats.bytesPerSecond;
+        updateHostTelemetry(params.hostIds, (h) => ({
+          ...h,
+          status: 'uploading',
+          loadedBytes: stats.loadedBytes,
+          totalBytes: stats.totalBytes,
+          remainingBytes: stats.remainingBytes,
+          percent: Math.min(95, stats.percent),
+          bytesPerSecond: stats.bytesPerSecond,
+          etaSeconds: stats.etaSeconds,
+          partIndex: i + 1,
+          totalParts: effectiveTotal,
+        }));
       }
 
-      setUploadStageText(t('Menyebarkan ke mirror tujuan...', 'Distributing to target mirrors...'));
+      setUploadStageText(
+        t(
+          `Menyebarkan paralel ke ${targetNamesPreview}...`,
+          `Distributing in parallel to ${targetNamesPreview}...`
+        )
+      );
+      updateHostTelemetry(params.hostIds, (h) => ({
+        ...h,
+        status: 'distributing',
+        loadedBytes: params.file.size,
+        remainingBytes: 0,
+        percent: 96,
+        bytesPerSecond: null,
+        etaSeconds: null,
+      }));
+
       const completeRes = await fetch('/api/v1/uploads/transit/complete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -816,13 +952,35 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
         }),
       });
       activeTransitUploadIdRef.current = null;
-      setUploadProgressPct(100);
 
       const data = (await completeRes.json()) as {
         bundle?: PublicShareBundle;
         outcomes?: UploadOutcome[];
         error?: string;
       };
+      if (data.outcomes) {
+        const outcomeMap = new Map(data.outcomes.map((o) => [o.hostId, o]));
+        updateHostTelemetry(params.hostIds, (h) => {
+          const matched = outcomeMap.get(h.hostId);
+          if (!matched) return h;
+          return matched.ok
+            ? {
+                ...h,
+                status: 'completed',
+                loadedBytes: h.totalBytes,
+                remainingBytes: 0,
+                percent: 100,
+                latencyMs: matched.latencyMs,
+                url: matched.url,
+              }
+            : {
+                ...h,
+                status: 'failed',
+                error: matched.error,
+              };
+        });
+      }
+      setUploadProgressPct(100);
       return {
         bundle: params.createBundleOnServer ? data.bundle : undefined,
         outcomes: data.outcomes || [],
@@ -907,6 +1065,20 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
           });
         }
 
+        const initialTelemetry = createInitialHostTelemetryList({
+          selectedHostIds,
+          directBrowserHostIds:
+            executionPlan.strategy === 'direct_browser' || executionPlan.strategy === 'hybrid_split'
+              ? executionPlan.directBrowserHostIds
+              : [],
+          defaultRelayRoute:
+            fileToUpload.size <= DIRECT_WORKER_MAX_BYTES ? 'direct_server' : 'r2_multipart_transit',
+          hostNameResolver: (id) => HOST_MAP[id]?.name ?? id,
+          fileSizeBytes: fileToUpload.size,
+        });
+        hostTelemetriesRef.current = initialTelemetry;
+        setHostTelemetries(initialTelemetry);
+
         const collectedOutcomes: UploadOutcome[] = [];
         const directSucceededMirrors: Array<{ hostId: string; hostName: string; url: string }> = [];
         const fallbackRelayHostIds: string[] = [];
@@ -917,27 +1089,102 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
           executionPlan.strategy === 'hybrid_split'
         ) {
           const directTargets = executionPlan.directBrowserHostIds;
-          const progressByHost: Record<string, number> = {};
+          const directNames = directTargets.map((id) => HOST_MAP[id]?.name ?? id).join(', ');
           setUploadStageText(
-            t('Mengunggah langsung ke endpoint mirror...', 'Uploading directly to mirror endpoints...')
+            t(
+              `Mengunggah langsung dari peramban ke ${directNames}...`,
+              `Uploading directly from browser to ${directNames}...`
+            )
           );
 
           const directResults = await Promise.all(
             directTargets.map(async (hostId) => {
               const host = HOST_MAP[hostId];
+              const hostStartedAt = Date.now();
+              let lastSampleAt = hostStartedAt;
+              let lastSampleBytes = 0;
+              let smoothedBps: number | null = null;
+
+              updateHostTelemetry([hostId], (h) => ({
+                ...h,
+                status: 'uploading',
+                startedAtMs: hostStartedAt,
+              }));
+
               const res = await uploadDirectFromBrowser({
                 hostId,
                 hostName: host?.name ?? hostId,
                 file: fileToUpload,
                 apiKey: savedApiKeys[hostId],
                 signal: controller.signal,
-                onProgress: (pct) => {
-                  progressByHost[hostId] = pct;
-                  const vals = Object.values(progressByHost);
-                  const avg = vals.reduce((acc, n) => acc + n, 0) / Math.max(1, directTargets.length);
-                  setUploadProgressPct(Math.round(avg));
+                onProgress: (ev) => {
+                  const now = Date.now();
+                  const deltaMs = now - lastSampleAt;
+                  const deltaBytes = ev.loadedBytes - lastSampleBytes;
+                  const stats = computeSpeedAndEta({
+                    loadedBytes: ev.loadedBytes,
+                    totalBytes: ev.totalBytes || fileToUpload.size,
+                    elapsedMs: now - hostStartedAt,
+                    deltaBytes: deltaMs >= 180 ? deltaBytes : undefined,
+                    deltaMs: deltaMs >= 180 ? deltaMs : undefined,
+                    previousBps: smoothedBps,
+                  });
+                  if (deltaMs >= 180) {
+                    lastSampleAt = now;
+                    lastSampleBytes = ev.loadedBytes;
+                    smoothedBps = stats.bytesPerSecond;
+                  }
+                  updateHostTelemetry([hostId], (h) => ({
+                    ...h,
+                    status: ev.phase === 'finalizing' ? 'distributing' : 'uploading',
+                    loadedBytes: stats.loadedBytes,
+                    totalBytes: stats.totalBytes,
+                    remainingBytes: stats.remainingBytes,
+                    percent: ev.percent,
+                    bytesPerSecond: ev.phase === 'finalizing' ? null : stats.bytesPerSecond,
+                    etaSeconds: ev.phase === 'finalizing' ? null : stats.etaSeconds,
+                    partIndex: ev.partIndex,
+                    totalParts: ev.totalParts,
+                  }));
                 },
               });
+
+              if (res.ok && res.url) {
+                updateHostTelemetry([hostId], (h) => ({
+                  ...h,
+                  status: 'completed',
+                  loadedBytes: h.totalBytes,
+                  remainingBytes: 0,
+                  percent: 100,
+                  bytesPerSecond: null,
+                  etaSeconds: 0,
+                  latencyMs: res.latencyMs,
+                  url: res.url,
+                }));
+              } else if (res.corsBlocked && fileToUpload.size <= R2_TRANSIT_MAX_BYTES) {
+                updateHostTelemetry([hostId], (h) => ({
+                  ...h,
+                  route:
+                    fileToUpload.size <= DIRECT_WORKER_MAX_BYTES
+                      ? 'direct_server'
+                      : 'r2_multipart_transit',
+                  status: 'fallback_relay',
+                  loadedBytes: 0,
+                  remainingBytes: h.totalBytes,
+                  percent: 0,
+                  bytesPerSecond: null,
+                  etaSeconds: null,
+                }));
+              } else {
+                updateHostTelemetry([hostId], (h) => ({
+                  ...h,
+                  status: 'failed',
+                  bytesPerSecond: null,
+                  etaSeconds: null,
+                  error: res.error,
+                }));
+              }
+
               return res;
             })
           );
@@ -981,8 +1228,18 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
 
         if (remainingRelayHosts.length > 0) {
           if (fileToUpload.size <= DIRECT_WORKER_MAX_BYTES) {
-            // Direct zero-R2 single-hop parallel fan-out
-            setUploadStageText(t('Menyebarkan langsung ke mirror paralel...', 'Distributing directly to parallel mirrors...'));
+            // Direct zero-R2 single-hop parallel fan-out with real XHR upload progress
+            const relayNames = remainingRelayHosts.map((id) => HOST_MAP[id]?.name ?? id);
+            const relayPreview =
+              relayNames.slice(0, 3).join(', ') +
+              (relayNames.length > 3 ? ` +${relayNames.length - 3}` : '');
+            setUploadStageText(
+              t(
+                `Mengunggah berkas ke relay untuk ${relayPreview}...`,
+                `Uploading file to relay for ${relayPreview}...`
+              )
+            );
+
             const form = new FormData();
             form.append('file', fileToUpload);
             form.append('title', title.trim() || fileToUpload.name);
@@ -994,20 +1251,105 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
               form.append('apiKeys', JSON.stringify(savedApiKeys));
             }
 
-            const res = await fetch('/api/v1/shares', {
+            const relayStartedAt = Date.now();
+            let lastSampleAt = relayStartedAt;
+            let lastSampleBytes = 0;
+            let smoothedBps: number | null = null;
+
+            updateHostTelemetry(remainingRelayHosts, (h) => ({
+              ...h,
+              route: 'direct_server',
+              status: 'uploading',
+              startedAtMs: relayStartedAt,
+            }));
+
+            const xhrRes = await sendBrowserUploadXhr({
               method: 'POST',
+              url: '/api/v1/shares',
               body: form,
               signal: controller.signal,
+              onProgress: (loaded, total) => {
+                const now = Date.now();
+                const scaledLoaded =
+                  total > 0 && fileToUpload.size > 0
+                    ? Math.min(fileToUpload.size, Math.round((loaded / total) * fileToUpload.size))
+                    : loaded;
+                const deltaMs = now - lastSampleAt;
+                const deltaBytes = scaledLoaded - lastSampleBytes;
+                const stats = computeSpeedAndEta({
+                  loadedBytes: scaledLoaded,
+                  totalBytes: fileToUpload.size,
+                  elapsedMs: now - relayStartedAt,
+                  deltaBytes: deltaMs >= 180 ? deltaBytes : undefined,
+                  deltaMs: deltaMs >= 180 ? deltaMs : undefined,
+                  previousBps: smoothedBps,
+                });
+                if (deltaMs >= 180) {
+                  lastSampleAt = now;
+                  lastSampleBytes = scaledLoaded;
+                  smoothedBps = stats.bytesPerSecond;
+                }
+                updateHostTelemetry(remainingRelayHosts, (h) => ({
+                  ...h,
+                  status: 'uploading',
+                  loadedBytes: stats.loadedBytes,
+                  totalBytes: stats.totalBytes,
+                  remainingBytes: stats.remainingBytes,
+                  percent: Math.min(92, stats.percent),
+                  bytesPerSecond: stats.bytesPerSecond,
+                  etaSeconds: stats.etaSeconds,
+                }));
+              },
+              onUploadComplete: () => {
+                setUploadStageText(
+                  t(
+                    `Menyebarkan paralel ke ${relayPreview}...`,
+                    `Distributing in parallel to ${relayPreview}...`
+                  )
+                );
+                updateHostTelemetry(remainingRelayHosts, (h) => ({
+                  ...h,
+                  status: 'distributing',
+                  loadedBytes: fileToUpload.size,
+                  remainingBytes: 0,
+                  percent: 95,
+                  bytesPerSecond: null,
+                  etaSeconds: null,
+                }));
+              },
             });
-            const data = (await res.json()) as {
+
+            const data = (JSON.parse(xhrRes.responseText || '{}')) as {
               bundle?: PublicShareBundle;
               outcomes?: UploadOutcome[];
               error?: string;
             };
-            if (data.outcomes) collectedOutcomes.push(...data.outcomes);
-            if (res.ok && data.bundle && directSucceededMirrors.length === 0) {
+            if (data.outcomes) {
+              collectedOutcomes.push(...data.outcomes);
+              const outcomeMap = new Map(data.outcomes.map((o) => [o.hostId, o]));
+              updateHostTelemetry(remainingRelayHosts, (h) => {
+                const matched = outcomeMap.get(h.hostId);
+                if (!matched) return h;
+                return matched.ok
+                  ? {
+                      ...h,
+                      status: 'completed',
+                      loadedBytes: h.totalBytes,
+                      remainingBytes: 0,
+                      percent: 100,
+                      latencyMs: matched.latencyMs,
+                      url: matched.url,
+                    }
+                  : {
+                      ...h,
+                      status: 'failed',
+                      error: matched.error,
+                    };
+              });
+            }
+            if (xhrRes.ok && data.bundle && directSucceededMirrors.length === 0) {
               finalBundle = data.bundle;
-            } else if (!res.ok && directSucceededMirrors.length === 0) {
+            } else if (!xhrRes.ok && directSucceededMirrors.length === 0) {
               setUploadOutcomes(collectedOutcomes);
               setErrorMsg(
                 data.error || t('Gagal mengunggah ke mirror publik.', 'Failed to upload to public mirrors.')
@@ -1099,6 +1441,8 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
       } finally {
         abortControllerRef.current = null;
         activeTransitUploadIdRef.current = null;
+        hostTelemetriesRef.current = [];
+        setHostTelemetries([]);
         setSubmitting(false);
         setUploadProgressPct(null);
         setUploadStageText(null);
@@ -1164,10 +1508,26 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
       }
 
       setSubmitting(true);
-      setUploadProgressPct(null);
+      setUploadProgressPct(15);
+      const vzTargetSize = activeSubjectSizeBytes;
+      const vzHostTelemetry = createInitialHostTelemetryList({
+        selectedHostIds,
+        directBrowserHostIds: [],
+        defaultRelayRoute: 'direct_server',
+        hostNameResolver: (id) => HOST_MAP[id]?.name ?? id,
+        fileSizeBytes: vzTargetSize,
+      }).map((h) => ({
+        ...h,
+        status: 'distributing' as const,
+        loadedBytes: vzTargetSize,
+        remainingBytes: 0,
+        percent: 85,
+      }));
+      hostTelemetriesRef.current = vzHostTelemetry;
+      setHostTelemetries(vzHostTelemetry);
       setUploadStageText(
         t(
-          'Mengambil paket .vz* dari VZ Desk & mengunggah paralel ke mirror...',
+          'Mengambil paket .vz* dari VZ Desk & menyebarkan paralel ke mirror...',
           'Fetching .vz* package from VZ Desk & distributing to mirrors...'
         )
       );
@@ -1226,7 +1586,10 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
           )
         );
       } finally {
+        hostTelemetriesRef.current = [];
+        setHostTelemetries([]);
         setSubmitting(false);
+        setUploadProgressPct(null);
         setUploadStageText(null);
       }
     } else {
@@ -1776,7 +2139,7 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
                     </button>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 md:grid-cols-3">
                     {quickGridHosts.map((host) => {
                       const checked = selectedHostIds.includes(host.id);
                       const atLimit = !checked && selectedHostIds.length >= MAX_PARALLEL_SELECT;
@@ -1965,19 +2328,18 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
               </div>
             </div>
 
-            {submitting && uploadProgressPct !== null && (
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
-                  <span>{uploadStageText || t('Mengunggah berkas...', 'Uploading file...')}</span>
-                  <span className="font-mono font-semibold tabular-nums">{uploadProgressPct}%</span>
-                </div>
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-[#232732]">
-                  <div
-                    className="h-full bg-blue-600 transition-transform duration-150"
-                    style={{ width: `${Math.max(4, uploadProgressPct)}%` }}
-                  />
-                </div>
-              </div>
+            {submitting && (hostTelemetries.length > 0 || uploadProgressPct !== null) && (
+              <UploadProgressPanel
+                hosts={hostTelemetries}
+                stageText={uploadStageText}
+                fileName={
+                  mode === 'vzlink'
+                    ? wrapVzAsZip
+                      ? vzLinkMeta?.wrappedFileName
+                      : vzLinkMeta?.fileName
+                    : selectedFile?.name
+                }
+              />
             )}
 
             {errorMsg && (
