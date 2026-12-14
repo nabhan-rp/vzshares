@@ -44,153 +44,167 @@ export async function POST(req: NextRequest) {
   const ownerLabel = user?.name || (bearer ? `API (${bearer.label})` : 'Anonim');
   const contentType = (req.headers.get('content-type') || '').toLowerCase();
 
-  // Mode 1: Direct Zero-Hop Multipart File Upload (<= 40 MiB, skips R2 completely)
+  // Mode 1: Direct Zero-Hop Multipart File Upload (<= 10 MiB, skips R2 completely)
   if (contentType.includes('multipart/form-data')) {
-    const form = await req.formData();
-    const file = form.get('file');
-    if (!(file instanceof File) || file.size <= 0) {
-      return NextResponse.json({ error: 'Pilih berkas yang valid untuk diunggah.' }, { status: 400 });
-    }
-
-    const title = String(form.get('title') || file.name).trim().slice(0, 120);
-    const notes = String(form.get('notes') || '').trim().slice(0, 500);
-    const password = String(form.get('password') || '').trim().slice(0, 80);
-    const expiresRaw = Number(form.get('expiresInDays') || 0);
-    const expiresInDays = Number.isFinite(expiresRaw) && expiresRaw > 0 ? Math.min(365, expiresRaw) : null;
-    const hostsRaw = String(form.get('hosts') || 'vzfiles,catbox,litterbox,tmpfiles,uguu');
-    const hostIds = hostsRaw
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    if (hostIds.length === 0) {
-      return NextResponse.json({ error: 'Pilih minimal satu endpoint mirror tujuan.' }, { status: 400 });
-    }
-
-    // Server-side dynamic mirror limit check
-    const dynamicLimit = computeEffectiveUploadLimit(hostIds);
-    if (dynamicLimit.maxBytes !== null && file.size > dynamicLimit.maxBytes) {
-      return NextResponse.json(
-        {
-          error: dynamicLimit.limitingHost
-            ? `Ukuran berkas melebihi batas ${dynamicLimit.maxLabel} dari ${dynamicLimit.limitingHost.name}.`
-            : `Ukuran berkas melebihi batas ${dynamicLimit.maxLabel} untuk pilihan mirror saat ini.`,
-        },
-        { status: 413 }
-      );
-    }
-
-    if (file.size > DIRECT_WORKER_MAX_BYTES) {
-      return NextResponse.json(
-        { error: 'Berkas besar otomatis membutuhkan unggahan bertahap (/api/v1/uploads/transit).' },
-        { status: 413 }
-      );
-    }
-
-    const storedKeys = ownerSub ? await getDecryptedHostKeysForUser(ownerSub) : {};
-    const userApiKeys: Record<string, string> = { ...storedKeys };
-    const apiKeysRaw = form.get('apiKeys');
-    if (typeof apiKeysRaw === 'string' && apiKeysRaw.trim()) {
-      try {
-        const parsed = JSON.parse(apiKeysRaw) as Record<string, unknown>;
-        for (const [k, v] of Object.entries(parsed)) {
-          if (typeof v === 'string' && v.trim()) {
-            userApiKeys[k] = v.trim();
-          }
-        }
-      } catch {
-        // Ignore malformed optional API keys map
+    try {
+      const form = await req.formData();
+      const file = form.get('file');
+      if (!(file instanceof File) || file.size <= 0) {
+        return NextResponse.json({ error: 'Pilih berkas yang valid untuk diunggah.' }, { status: 400 });
       }
-    }
 
-    let fileBuffer = Buffer.from(await file.arrayBuffer());
-    let effectiveFileName = file.name;
-    let effectiveMimeType = file.type || 'application/octet-stream';
+      const title = String(form.get('title') || file.name).trim().slice(0, 120);
+      const notes = String(form.get('notes') || '').trim().slice(0, 500);
+      const password = String(form.get('password') || '').trim().slice(0, 80);
+      const expiresRaw = Number(form.get('expiresInDays') || 0);
+      const expiresInDays = Number.isFinite(expiresRaw) && expiresRaw > 0 ? Math.min(365, expiresRaw) : null;
+      const hostsRaw = String(form.get('hosts') || 'vzfiles,catbox,litterbox,tmpfiles,uguu');
+      const hostIds = hostsRaw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
 
-    // Server-side VZ Desk `.vz*` 6-matrix protection guardrail (zero client bypass)
-    const rawInspection = await inspectVzUploadBuffer(new Uint8Array(fileBuffer), effectiveFileName);
-    const vzInspection = rawInspection.isVzFile
-      ? await verifyVzPackageWithServiceBinding(rawInspection)
-      : rawInspection;
+      if (hostIds.length === 0) {
+        return NextResponse.json({ error: 'Pilih minimal satu endpoint mirror tujuan.' }, { status: 400 });
+      }
 
-    if (vzInspection.isVzFile && !vzInspection.allowedToUpload) {
-      const firstViolation = vzInspection.violations[0];
-      return NextResponse.json(
-        {
-          error:
-            firstViolation?.messageId ||
-            'Unggahan berkas VZ Desk (.vz*) diblokir oleh matriks perlindungan 6-izin.',
-          vzGuard: {
-            extension: vzInspection.extension,
-            matrix: vzInspection.matrix,
-            violations: vzInspection.violations,
+      // Server-side dynamic mirror limit check
+      const dynamicLimit = computeEffectiveUploadLimit(hostIds);
+      if (dynamicLimit.maxBytes !== null && file.size > dynamicLimit.maxBytes) {
+        return NextResponse.json(
+          {
+            error: dynamicLimit.limitingHost
+              ? `Ukuran berkas melebihi batas ${dynamicLimit.maxLabel} dari ${dynamicLimit.limitingHost.name}.`
+              : `Ukuran berkas melebihi batas ${dynamicLimit.maxLabel} untuk pilihan mirror saat ini.`,
           },
-        },
-        { status: 403 }
+          { status: 413 }
+        );
+      }
+
+      if (file.size > DIRECT_WORKER_MAX_BYTES) {
+        return NextResponse.json(
+          { error: 'Berkas > 10 MB otomatis membutuhkan unggahan bertahap (/api/v1/uploads/transit).' },
+          { status: 413 }
+        );
+      }
+
+      const storedKeys = ownerSub ? await getDecryptedHostKeysForUser(ownerSub) : {};
+      const userApiKeys: Record<string, string> = { ...storedKeys };
+      const apiKeysRaw = form.get('apiKeys');
+      if (typeof apiKeysRaw === 'string' && apiKeysRaw.trim()) {
+        try {
+          const parsed = JSON.parse(apiKeysRaw) as Record<string, unknown>;
+          for (const [k, v] of Object.entries(parsed)) {
+            if (typeof v === 'string' && v.trim()) {
+              userApiKeys[k] = v.trim();
+            }
+          }
+        } catch {
+          // Ignore malformed optional API keys map
+        }
+      }
+
+      const wrapVzZipFlag = String(form.get('wrapVzZip') || '').toLowerCase() === 'true';
+      let effectiveFileName = file.name;
+      let effectiveMimeType = file.type || 'application/octet-stream';
+      let fileBuffer = Buffer.from(await file.arrayBuffer());
+
+      // Server-side VZ Desk `.vz*` 6-matrix protection guardrail (zero client bypass)
+      const rawInspection = await inspectVzUploadBuffer(
+        new Uint8Array(fileBuffer.buffer, fileBuffer.byteOffset, fileBuffer.byteLength),
+        effectiveFileName
       );
-    }
+      const vzInspection = rawInspection.isVzFile
+        ? await verifyVzPackageWithServiceBinding(rawInspection)
+        : rawInspection;
 
-    // Optional automatic `.vz*.zip` wrapping for mirrors that reject custom extensions
-    const wrapVzZipFlag = String(form.get('wrapVzZip') || '').toLowerCase() === 'true';
-    if (vzInspection.isVzFile && !vzInspection.isWrappedZip && wrapVzZipFlag) {
-      const wrapped = wrapVzFileAsZip(new Uint8Array(fileBuffer), effectiveFileName);
-      fileBuffer = Buffer.from(wrapped.bytes);
-      effectiveFileName = wrapped.fileName;
-      effectiveMimeType = wrapped.mimeType;
-    }
+      if (vzInspection.isVzFile && !vzInspection.allowedToUpload) {
+        const firstViolation = vzInspection.violations[0];
+        return NextResponse.json(
+          {
+            error:
+              firstViolation?.messageId ||
+              'Unggahan berkas VZ Desk (.vz*) diblokir oleh matriks perlindungan 6-izin.',
+            vzGuard: {
+              extension: vzInspection.extension,
+              matrix: vzInspection.matrix,
+              violations: vzInspection.violations,
+            },
+          },
+          { status: 403 }
+        );
+      }
 
-    const sha256 = createHash('sha256').update(fileBuffer).digest('hex');
+      // Optional automatic `.vz*.zip` wrapping for mirrors that reject custom extensions
+      if (vzInspection.isVzFile && !vzInspection.isWrappedZip && wrapVzZipFlag) {
+        const wrapped = wrapVzFileAsZip(
+          new Uint8Array(fileBuffer.buffer, fileBuffer.byteOffset, fileBuffer.byteLength),
+          effectiveFileName
+        );
+        fileBuffer = Buffer.from(wrapped.bytes);
+        effectiveFileName = wrapped.fileName;
+        effectiveMimeType = wrapped.mimeType;
+      }
 
-    const outcomes = await fanoutUploadToMirrors({
-      fileBuffer,
-      fileName: effectiveFileName,
-      mimeType: effectiveMimeType,
-      hostIds,
-      userApiKeys,
-    });
+      const sha256 = createHash('sha256').update(fileBuffer).digest('hex');
 
-    const successfulMirrors = outcomes
-      .filter((o) => o.ok && o.mirror)
-      .map((o) => o.mirror as MirrorEntry);
+      const outcomes = await fanoutUploadToMirrors({
+        fileBuffer,
+        fileName: effectiveFileName,
+        mimeType: effectiveMimeType,
+        hostIds,
+        userApiKeys,
+      });
 
-    if (successfulMirrors.length === 0) {
+      const successfulMirrors = outcomes
+        .filter((o) => o.ok && o.mirror)
+        .map((o) => o.mirror as MirrorEntry);
+
+      if (successfulMirrors.length === 0) {
+        return NextResponse.json(
+          {
+            error: 'Semua mirror publik menolak atau tidak dapat dijangkau saat ini. Coba pilih host lain atau gunakan mode Tautan Mirror.',
+            outcomes: outcomes.map((o) => ({ hostId: o.hostId, hostName: o.hostName, ok: o.ok, error: o.error })),
+          },
+          { status: 502 }
+        );
+      }
+
+      const bundle = await createBundleAsync({
+        title,
+        fileName: effectiveFileName,
+        fileSizeBytes: fileBuffer.length,
+        mimeType: effectiveMimeType,
+        sha256,
+        expiresInDays,
+        ownerSub,
+        ownerLabel,
+        password: password || undefined,
+        notes: notes || undefined,
+        mirrors: successfulMirrors,
+      });
+
       return NextResponse.json(
         {
-          error: 'Semua mirror publik menolak atau tidak dapat dijangkau saat ini. Coba pilih host lain atau gunakan mode Tautan Mirror.',
-          outcomes: outcomes.map((o) => ({ hostId: o.hostId, hostName: o.hostName, ok: o.ok, error: o.error })),
+          bundle,
+          outcomes: outcomes.map((o) => ({
+            hostId: o.hostId,
+            hostName: o.hostName,
+            ok: o.ok,
+            url: o.mirror?.url,
+            latencyMs: o.mirror?.latencyMs,
+            error: o.error,
+          })),
         },
-        { status: 502 }
+        { status: 201 }
+      );
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : 'Kesalahan internal server saat mengunggah.';
+      return NextResponse.json(
+        { error: `Gagal memproses unggahan di server: ${detail}` },
+        { status: 500 }
       );
     }
-
-    const bundle = await createBundleAsync({
-      title,
-      fileName: effectiveFileName,
-      fileSizeBytes: fileBuffer.length,
-      mimeType: effectiveMimeType,
-      sha256,
-      expiresInDays,
-      ownerSub,
-      ownerLabel,
-      password: password || undefined,
-      notes: notes || undefined,
-      mirrors: successfulMirrors,
-    });
-
-    return NextResponse.json(
-      {
-        bundle,
-        outcomes: outcomes.map((o) => ({
-          hostId: o.hostId,
-          hostName: o.hostName,
-          ok: o.ok,
-          url: o.mirror?.url,
-          latencyMs: o.mirror?.latencyMs,
-          error: o.error,
-        })),
-      },
-      { status: 201 }
-    );
   }
 
   // Mode 2: JSON Multi-Mirror URL Bundle Creation

@@ -4,8 +4,10 @@ import { HOST_MAP, type MirrorHost } from './hosts-registry';
  * Pure Upload Routing, Dynamic Mirror Size Limit & Adaptive Device Chunking Engine.
  *
  * Design constraints calibrated to Cloudflare Workers / R2 / Containers & VZ Convert lessons:
- * - Cloudflare Worker safe single-request body & 128 MB isolate RAM ceiling: 40 MiB
- *   (below the ~48 MB comfort ceiling so direct Worker passthrough never OOMs or times out).
+ * - Cloudflare Worker safe single-request body & 128 MB isolate RAM ceiling: 10 MiB
+ *   (Next.js + OpenNext runtime uses ~45–55 MB; keeping direct passthrough <= 10 MiB prevents
+ *   Error 1102 OOM kills on 25+ MB multi-mirror uploads and routes larger files through
+ *   direct-browser CORS + chunked R2 transit -> Hybrid Container fan-out, matching VZ Convert).
  * - Cloudflare R2 multipart part size:
  *   - R2 minimum part size (except last part): 5 MiB (5,242,880 bytes)
  *   - Desktop default chunk size: 10 MiB (tuned per VZ Convert production timeout feedback,
@@ -18,7 +20,7 @@ import { HOST_MAP, type MirrorHost } from './hosts-registry';
  *   0 R2 storage cost, and unlock > 5 GB / Unlimited transfers when all selected mirrors support it!
  */
 
-export const DIRECT_WORKER_MAX_BYTES = 40 * 1024 * 1024; // 40 MiB (safe under 48 MB Worker request / 128 MB RAM)
+export const DIRECT_WORKER_MAX_BYTES = 10 * 1024 * 1024; // 10 MiB (128 MB Worker RAM safe ceiling)
 export const R2_TRANSIT_MAX_MB = 5 * 1024; // 5 GiB = 5,120 MB
 export const R2_TRANSIT_MAX_BYTES = R2_TRANSIT_MAX_MB * 1024 * 1024;
 export const UNLIMITED_THRESHOLD_MB = 1024 * 100; // >= 100 GB treated as Unlimited in catalog
@@ -63,9 +65,9 @@ export interface EffectiveUploadLimit {
 
 export type UploadRouteStrategy =
   | 'direct_browser' // All selected mirrors uploaded directly from browser (0 Worker/R2 hop, >5GB ok)
-  | 'direct_server' // <= 40 MiB -> direct Worker/server parallel fan-out, ZERO R2 transit
-  | 'r2_multipart_transit' // > 40 MiB -> adaptive chunked R2 multipart -> parallel fan-out -> immediate purge
-  | 'hybrid_split'; // > 40 MiB -> CORS-capable mirrors go browser-direct while remaining mirrors use R2 transit
+  | 'direct_server' // <= 10 MiB -> direct Worker/server fan-out, ZERO R2 transit
+  | 'r2_multipart_transit' // > 10 MiB -> adaptive chunked R2 transit -> Hybrid Container fan-out -> immediate purge
+  | 'hybrid_split'; // > 10 MiB -> CORS-capable mirrors go browser-direct while remaining mirrors use R2 transit
 
 export interface UploadExecutionPlan {
   allowed: boolean;

@@ -24,11 +24,15 @@ param fanoutWorkerSecret string
 @secure()
 param ghcrToken string = ''
 
+@description('Optional existing Container Apps Managed Environment ID in the same region (reuses existing env to satisfy Azure for Students 1-env-per-region quota)')
+param existingContainerEnvId string = ''
+
 var namePrefix = 'vzshares'
 var usePrivateGhcr = !empty(ghcrToken)
+var reuseExistingEnv = !empty(existingContainerEnvId)
 var ghcrImage = 'ghcr.io/${toLower(githubOwner)}/${toLower(githubRepo)}-fanout:${imageTag}'
 
-resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2022-10-01' = {
+resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2023-09-01' = if (!reuseExistingEnv) {
   name: '${namePrefix}-logs'
   location: location
   properties: {
@@ -36,10 +40,13 @@ resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2022-10-01' = {
       name: 'PerGB2018'
     }
     retentionInDays: 30
+    workspaceCapping: {
+      dailyQuotaGb: json('0.1')
+    }
   }
 }
 
-resource containerEnv 'Microsoft.App/managedEnvironments@2024-03-01' = {
+resource containerEnv 'Microsoft.App/managedEnvironments@2024-03-01' = if (!reuseExistingEnv) {
   name: '${namePrefix}-env'
   location: location
   properties: {
@@ -50,6 +57,12 @@ resource containerEnv 'Microsoft.App/managedEnvironments@2024-03-01' = {
         sharedKey: logAnalytics.listKeys().primarySharedKey
       }
     }
+    workloadProfiles: [
+      {
+        name: 'Consumption'
+        workloadProfileType: 'Consumption'
+      }
+    ]
   }
 }
 
@@ -57,7 +70,7 @@ resource fanoutApp 'Microsoft.App/containerApps@2024-03-01' = {
   name: '${namePrefix}-fanout'
   location: location
   properties: {
-    managedEnvironmentId: containerEnv.id
+    managedEnvironmentId: reuseExistingEnv ? existingContainerEnvId : containerEnv.id
     workloadProfileName: 'Consumption'
     configuration: {
       activeRevisionsMode: 'Single'

@@ -461,15 +461,29 @@ test('Adaptive chunking tunes 5 MiB for low-RAM/mobile/tight-storage and 10 MiB 
 test('Zero-hop direct-first route planner skips R2 whenever possible and flags incompatible mirrors', async () => {
   const { planUploadExecution, DESKTOP_CHUNK_BYTES } = await import('./upload-router');
 
-  // 15 MB to Catbox + Uguu -> direct_server, ZERO R2 transit!
+  // 8 MB (<= 10 MiB Worker RAM ceiling) to Catbox + Uguu -> direct_server, ZERO R2 transit!
   const smallPlan = planUploadExecution({
-    fileSizeBytes: 15 * 1024 * 1024,
+    fileSizeBytes: 8 * 1024 * 1024,
     selectedHostIds: ['catbox', 'uguu'],
     deviceHints: { deviceMemoryGb: 16, viewportWidth: 1440 },
   });
   assert.equal(smallPlan.allowed, true);
   assert.equal(smallPlan.strategy, 'direct_server');
   assert.equal(smallPlan.usesR2Transit, false);
+
+  // 25.5 MB (> 10 MiB Worker ceiling) to VZ Files + Catbox + Litterbox + TmpFiles + Uguu
+  // -> hybrid_split so VZ Files uploads browser-direct and relay mirrors use 10 MiB chunked transit!
+  const mediumHybrid = planUploadExecution({
+    fileSizeBytes: Math.round(25.5 * 1024 * 1024),
+    selectedHostIds: ['vzfiles', 'catbox', 'litterbox', 'tmpfiles', 'uguu'],
+    deviceHints: { deviceMemoryGb: 16, viewportWidth: 1440 },
+  });
+  assert.equal(mediumHybrid.allowed, true);
+  assert.equal(mediumHybrid.strategy, 'hybrid_split');
+  assert.equal(mediumHybrid.usesR2Transit, true);
+  assert.deepEqual(mediumHybrid.directBrowserHostIds, ['vzfiles']);
+  assert.deepEqual(mediumHybrid.serverRelayHostIds, ['catbox', 'litterbox', 'tmpfiles', 'uguu']);
+  assert.equal(mediumHybrid.chunkSizeBytes, DESKTOP_CHUNK_BYTES);
 
   // 8 GB to VZ Files + Gofile -> direct_browser, ZERO R2 transit, ALLOWED (>5GB!)
   const hugeDirect = planUploadExecution({

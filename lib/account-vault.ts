@@ -554,7 +554,7 @@ export async function getTransitSession(uploadId: string): Promise<TransitUpload
 export async function storeTransitChunk(
   uploadId: string,
   chunkIndex: number,
-  chunkData: Buffer
+  chunkData: Uint8Array | Buffer
 ): Promise<TransitUploadSession | null> {
   const session = await getTransitSession(uploadId);
   if (!session || session.status !== 'staging') return null;
@@ -563,12 +563,16 @@ export async function storeTransitChunk(
   const objectKey = `${session.r2Prefix}/part-${String(chunkIndex).padStart(5, '0')}`;
 
   if (TRANSIT_BUCKET) {
-    await TRANSIT_BUCKET.put(objectKey, new Uint8Array(chunkData), {
+    const view =
+      chunkData instanceof Uint8Array
+        ? new Uint8Array(chunkData.buffer as ArrayBuffer, chunkData.byteOffset, chunkData.byteLength)
+        : new Uint8Array(chunkData);
+    await TRANSIT_BUCKET.put(objectKey, view, {
       httpMetadata: { contentType: 'application/octet-stream' },
     });
   } else {
     const map = getMemoryVault().transitBuffers.get(uploadId) ?? new Map<number, Buffer>();
-    map.set(chunkIndex, chunkData);
+    map.set(chunkIndex, Buffer.isBuffer(chunkData) ? chunkData : Buffer.from(chunkData));
     getMemoryVault().transitBuffers.set(uploadId, map);
   }
 
@@ -588,6 +592,41 @@ export async function storeTransitChunk(
   }
 
   return session;
+}
+
+/**
+ * Streams a single staged transit chunk directly from R2 (`obj.body`) to a Hybrid Container
+ * without buffering the file in Cloudflare Worker RAM (VZ Convert zero-buffer pattern).
+ */
+export async function readTransitChunkStream(
+  uploadId: string,
+  chunkIndex: number
+): Promise<{ body: ReadableStream<Uint8Array> | Uint8Array; size: number } | null> {
+  const session = await getTransitSession(uploadId);
+  if (!session || (session.status !== 'staging' && session.status !== 'completed')) return null;
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= session.totalChunks) {
+    return null;
+  }
+
+  const { TRANSIT_BUCKET } = getCloudflareBindings();
+  const key = `${session.r2Prefix}/part-${String(chunkIndex).padStart(5, '0')}`;
+
+  if (TRANSIT_BUCKET) {
+    const obj = await TRANSIT_BUCKET.get(key);
+    if (!obj) return null;
+    if (obj.body) {
+      return { body: obj.body, size: typeof obj.size === 'number' ? obj.size : 0 };
+    }
+    const ab = await obj.arrayBuffer();
+    return { body: new Uint8Array(ab), size: ab.byteLength };
+  }
+
+  const buf = getMemoryVault().transitBuffers.get(uploadId)?.get(chunkIndex);
+  if (!buf) return null;
+  return {
+    body: new Uint8Array(buf.buffer as ArrayBuffer, buf.byteOffset, buf.byteLength),
+    size: buf.byteLength,
+  };
 }
 
 /**
@@ -617,7 +656,9 @@ export async function assembleAndPurgeTransitSession(
     }
   }
 
-  const fileBuffer = Buffer.concat(parts);
+  const fileBuffer = parts.length === 1 ? parts[0] : Buffer.concat(parts);
+  parts.length = 0;
+
   const purgeAt = new Date(Date.now() + getTransitRetentionSeconds() * 1000).toISOString();
 
   session.status = 'completed';

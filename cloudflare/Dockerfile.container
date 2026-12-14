@@ -1,14 +1,21 @@
-# Companion Container image for large-file (>100 MB) R2 transit chunk reassembly
-# and streaming multi-mirror fan-out across Cloudflare Containers & Azure Container Apps.
+# Companion Container image for large-file (>10 MB up to 5 GB) R2 transit chunk reassembly
+# and disk-backed streaming multi-mirror fan-out across Azure Container Apps & Cloudflare Containers.
 FROM node:22-alpine
 
 WORKDIR /app
 
 RUN cat <<'EOF' > server.mjs
 import http from 'node:http';
-import { timingSafeEqual } from 'node:crypto';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { Readable } from 'node:stream';
 
 const PORT = Number(process.env.PORT || 8080);
+const UPLOAD_TIMEOUT_MS = 75_000;
+const USER_AGENT = 'VZShares-FanoutContainer/2.0 (+https://shares.vz.gay)';
 
 function isAuthorized(req) {
   const allowInternalCf = process.env.ALLOW_CF_INTERNAL_CONTAINER !== '0';
@@ -30,13 +37,548 @@ function isAuthorized(req) {
   return timingSafeEqual(provided, expected);
 }
 
-const server = http.createServer((req, res) => {
+function readJsonBody(req, maxBytes = 256 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error('Payload too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'));
+      } catch {
+        reject(new Error('Invalid JSON payload'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+async function streamChunksToTempFile({ appUrl, uploadId, totalChunks, authHeaders }) {
+  const safeId = String(uploadId).replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 64) || randomUUID();
+  const tmpPath = path.join(os.tmpdir(), `vzs-${safeId}-${Date.now()}.bin`);
+  const hash = createHash('sha256');
+  const ws = fs.createWriteStream(tmpPath);
+  let totalBytes = 0;
+
+  try {
+    for (let i = 0; i < totalChunks; i += 1) {
+      const url = `${appUrl.replace(/\/+$/, '')}/api/v1/uploads/transit?uploadId=${encodeURIComponent(uploadId)}&chunkIndex=${i}`;
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: authHeaders,
+        signal: AbortSignal.timeout(60_000),
+      });
+      if (!res.ok || !res.body) {
+        throw new Error(`Chunk ${i} download failed (HTTP ${res.status})`);
+      }
+
+      const nodeStream = Readable.fromWeb(res.body);
+      for await (const chunk of nodeStream) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        hash.update(buf);
+        totalBytes += buf.byteLength;
+        if (!ws.write(buf)) {
+          await new Promise((r) => ws.once('drain', r));
+        }
+      }
+    }
+
+    await new Promise((resolve, reject) => {
+      ws.end((err) => (err ? reject(err) : resolve()));
+    });
+
+    return { tmpPath, sha256: hash.digest('hex'), fileSizeBytes: totalBytes };
+  } catch (err) {
+    ws.destroy();
+    await fsp.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
+async function uploadSingleMirror({ hostId, fileBlob, tmpPath, fileName, mimeType, apiKey }) {
+  const startedAt = Date.now();
+  try {
+    let uploadedUrl = null;
+    const makeStream = () => Readable.toWeb(fs.createReadStream(tmpPath));
+
+    if (hostId === 'vzfiles') {
+      const baseUrl = (process.env.VZFILES_BASE_URL || 'https://files.vz.gay').replace(/\/+$/, '');
+      const headers = {
+        'Content-Type': mimeType || 'application/octet-stream',
+        'x-file-name': encodeURIComponent(fileName),
+      };
+      if (apiKey) headers['x-user-hash'] = apiKey;
+      const res = await fetch(`${baseUrl}/api/viking/legacy-upload`, {
+        method: 'POST',
+        headers,
+        body: fileBlob,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && (data?.url || data?.data?.url)) {
+        uploadedUrl = data.url || data.data.url;
+      } else if (res.ok && data?.hash) {
+        uploadedUrl = `${baseUrl}/?f=${encodeURIComponent(data.hash)}`;
+      } else {
+        throw new Error(data?.error || `HTTP ${res.status}`);
+      }
+    } else if (hostId === 'catbox') {
+      const form = new FormData();
+      form.append('reqtype', 'fileupload');
+      if (apiKey) form.append('userhash', apiKey);
+      form.append('fileToUpload', fileBlob, fileName);
+      const res = await fetch('https://catbox.moe/user/api.php', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const text = (await res.text()).trim();
+      if (res.ok && text.startsWith('http')) uploadedUrl = text;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'litterbox') {
+      const form = new FormData();
+      form.append('reqtype', 'fileupload');
+      form.append('time', '72h');
+      form.append('fileToUpload', fileBlob, fileName);
+      const res = await fetch('https://litterbox.catbox.moe/resources/internals/api.php', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const text = (await res.text()).trim();
+      if (res.ok && text.startsWith('http')) uploadedUrl = text;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'tmpfiles') {
+      const form = new FormData();
+      form.append('file', fileBlob, fileName);
+      const res = await fetch('https://tmpfiles.org/api/v1/upload', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.data?.url) uploadedUrl = data.data.url;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'uguu') {
+      const form = new FormData();
+      form.append('files[]', fileBlob, fileName);
+      const res = await fetch('https://uguu.se/upload', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.files?.[0]?.url) uploadedUrl = data.files[0].url;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'quax') {
+      const form = new FormData();
+      form.append('files[]', fileBlob, fileName);
+      const res = await fetch('https://qu.ax/upload.php', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.files?.[0]?.url) uploadedUrl = data.files[0].url;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'tempsh') {
+      const form = new FormData();
+      form.append('file', fileBlob, fileName);
+      const res = await fetch('https://temp.sh/upload', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const text = (await res.text()).trim();
+      if (res.ok && text.startsWith('http')) uploadedUrl = text;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'x0at') {
+      const form = new FormData();
+      form.append('file', fileBlob, fileName);
+      const res = await fetch('https://x0.at/', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const text = (await res.text()).trim();
+      if (res.ok && text.startsWith('http')) uploadedUrl = text;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === '0x0st') {
+      const form = new FormData();
+      form.append('file', fileBlob, fileName);
+      const res = await fetch('https://0x0.st', {
+        method: 'POST',
+        body: form,
+        headers: { 'User-Agent': USER_AGENT },
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const text = (await res.text()).trim();
+      if (res.ok && text.startsWith('http')) uploadedUrl = text;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'pomflainla') {
+      const form = new FormData();
+      form.append('files[]', fileBlob, fileName);
+      const res = await fetch('https://pomf.lain.la/upload.php', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.files?.[0]?.url) uploadedUrl = data.files[0].url;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'fileditch') {
+      const form = new FormData();
+      form.append('files[]', fileBlob, fileName);
+      const res = await fetch('https://up1.fileditch.com/upload.php', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.files?.[0]?.url) uploadedUrl = data.files[0].url;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'oshiat') {
+      const form = new FormData();
+      form.append('f', fileBlob, fileName);
+      form.append('expire', '120');
+      const res = await fetch('https://oshi.at/', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const text = (await res.text()).trim();
+      const match = text.match(/https?:\/\/oshi\.at\/[^\s]+/i);
+      if (res.ok && match?.[0]) uploadedUrl = match[0];
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'uguuaishiteiru') {
+      const form = new FormData();
+      form.append('files[]', fileBlob, fileName);
+      const res = await fetch('https://uguu.aishiteiru.moe/upload.php', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.files?.[0]?.url) uploadedUrl = data.files[0].url;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'gofile') {
+      const serverRes = await fetch('https://api.gofile.io/servers', { signal: AbortSignal.timeout(8_000) });
+      const serverJson = await serverRes.json().catch(() => null);
+      const serverName = serverJson?.data?.servers?.[0]?.name || 'store1';
+      const form = new FormData();
+      form.append('file', fileBlob, fileName);
+      const headers = {};
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+      const upRes = await fetch(`https://${serverName}.gofile.io/contents/uploadfile`, {
+        method: 'POST',
+        headers,
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const upJson = await upRes.json().catch(() => null);
+      if (upRes.ok && upJson?.data?.downloadPage) uploadedUrl = upJson.data.downloadPage;
+      else throw new Error(`HTTP ${upRes.status}`);
+    } else if (hostId === 'pixeldrain') {
+      const headers = {};
+      if (apiKey) headers.Authorization = `Basic ${Buffer.from(`:${apiKey}`).toString('base64')}`;
+      const res = await fetch(`https://pixeldrain.com/api/file/${encodeURIComponent(fileName)}`, {
+        method: 'PUT',
+        headers,
+        body: makeStream(),
+        duplex: 'half',
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.id) uploadedUrl = `https://pixeldrain.com/u/${data.id}`;
+      else throw new Error(data?.message || `HTTP ${res.status}`);
+    } else if (hostId === 'vikingfile') {
+      const srvRes = await fetch('https://vikingfile.com/api/get-server', { signal: AbortSignal.timeout(8_000) });
+      const srvJson = await srvRes.json().catch(() => null);
+      if (!srvRes.ok || !srvJson?.server) throw new Error(`HTTP ${srvRes.status}`);
+      const form = new FormData();
+      form.append('file', fileBlob, fileName);
+      if (apiKey) form.append('user', apiKey);
+      const upRes = await fetch(srvJson.server, {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const upJson = await upRes.json().catch(() => null);
+      if (upRes.ok && upJson?.url) uploadedUrl = upJson.url;
+      else throw new Error(`HTTP ${upRes.status}`);
+    } else if (hostId === 'buzzheavier') {
+      const headers = {};
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+      const res = await fetch(`https://w.buzzheavier.com/${encodeURIComponent(fileName)}`, {
+        method: 'PUT',
+        headers,
+        body: makeStream(),
+        duplex: 'half',
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.data?.id) uploadedUrl = `https://buzzheavier.com/${data.data.id}`;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'filebin') {
+      const binId = `vzs-${randomUUID().slice(0, 10)}`;
+      const res = await fetch(`https://filebin.net/${binId}/${encodeURIComponent(fileName)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: makeStream(),
+        duplex: 'half',
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      if (res.ok) uploadedUrl = `https://filebin.net/${binId}/${encodeURIComponent(fileName)}`;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'bashuploadcom') {
+      const res = await fetch(`https://bashupload.com/${encodeURIComponent(fileName)}`, {
+        method: 'PUT',
+        body: makeStream(),
+        duplex: 'half',
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const text = await res.text();
+      const match = text.match(/https:\/\/bashupload\.com\/[^\s]+/i);
+      if (res.ok && match?.[0]) uploadedUrl = match[0];
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'kitc') {
+      const form = new FormData();
+      form.append('file', fileBlob, fileName);
+      const res = await fetch('https://ki.tc/file/u/', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.file?.download_page) uploadedUrl = data.file.download_page;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'curlby') {
+      const form = new FormData();
+      form.append('file_3', fileBlob, fileName);
+      const res = await fetch('https://curl.by/', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const text = await res.text();
+      const match = text.match(/https:\/\/curl\.by\/\S+/i);
+      if (res.ok && match?.[0]) uploadedUrl = match[0];
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'tempfilesninja') {
+      const res = await fetch(`https://tempfiles.ninja/api/upload?filename=${encodeURIComponent(fileName)}`, {
+        method: 'POST',
+        body: makeStream(),
+        duplex: 'half',
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.download_url) uploadedUrl = data.download_url;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'cvsh') {
+      const res = await fetch(`https://c-v.sh/${encodeURIComponent(fileName)}`, {
+        method: 'PUT',
+        body: makeStream(),
+        duplex: 'half',
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const text = (await res.text()).trim();
+      const match = text.match(/https?:\/\/c-v\.sh\/\S+/i);
+      if (res.ok && (match?.[0] || text.startsWith('http'))) uploadedUrl = match?.[0] || text;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'nopastenet') {
+      const res = await fetch('https://nopaste.net/', {
+        method: 'PUT',
+        body: makeStream(),
+        duplex: 'half',
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const text = (await res.text()).trim();
+      const match = text.match(/https?:\/\/nopaste\.net\/\S+/i);
+      if (res.ok && (match?.[0] || text.startsWith('http'))) uploadedUrl = match?.[0] || text;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'ups3kai') {
+      const form = new FormData();
+      form.append('file', fileBlob, fileName);
+      const res = await fetch('https://up.s3k.ai/upload', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.url) uploadedUrl = data.url;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'upm1rai') {
+      const form = new FormData();
+      form.append('uploadType', '0');
+      form.append('file', fileBlob, fileName);
+      const res = await fetch('https://up.m1r.ai/upload', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.url) uploadedUrl = data.url;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'imoutokawaiisu') {
+      const form = new FormData();
+      form.append('files[]', fileBlob, fileName);
+      const res = await fetch('https://imouto.kawaii.su/api/upload', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.files?.[0]?.url) uploadedUrl = data.files[0].url;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'downloadgg') {
+      const form = new FormData();
+      form.append('file[]', fileBlob, fileName);
+      const res = await fetch('https://download.gg/server/upload5555.php', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const text = (await res.text()).trim();
+      if (res.ok && text && !text.includes('<html')) {
+        uploadedUrl = text.startsWith('http') ? text : `https://download.gg/file-${text.replace('&', '_')}`;
+      } else {
+        throw new Error(`HTTP ${res.status}`);
+      }
+    } else if (hostId === 'up2share') {
+      const form = new FormData();
+      form.append('file', fileBlob, fileName);
+      const headers = {};
+      if (apiKey) headers['X-Api-Key'] = apiKey;
+      const res = await fetch('https://up2sha.re/upload', {
+        method: 'POST',
+        headers,
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.result?.public_url) uploadedUrl = data.result.public_url;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === '1fichiercom') {
+      const headers = {};
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+      const srvRes = await fetch('https://api.1fichier.com/v1/upload/get_upload_server.cgi', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: '{}',
+        signal: AbortSignal.timeout(8_000),
+      });
+      const srvJson = await srvRes.json().catch(() => null);
+      if (!srvRes.ok || !srvJson?.url || !srvJson?.id) throw new Error(`HTTP ${srvRes.status}`);
+      const form = new FormData();
+      form.append('file[]', fileBlob, fileName);
+      const upRes = await fetch(`https://${srvJson.url}/upload.cgi?id=${encodeURIComponent(srvJson.id)}`, {
+        method: 'POST',
+        headers,
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const upText = await upRes.text();
+      const match = upText.match(/https:\/\/1fichier\.com\/\?[A-Za-z0-9]+/i);
+      if (upRes.ok && match?.[0]) uploadedUrl = match[0];
+      else throw new Error(`HTTP ${upRes.status}`);
+    } else if (hostId === 'krakenfilescom') {
+      const headers = {};
+      if (apiKey) headers['X-AUTH-TOKEN'] = apiKey;
+      const srvRes = await fetch('https://krakenfiles.com/api/server/available', {
+        headers,
+        signal: AbortSignal.timeout(8_000),
+      });
+      const srvJson = await srvRes.json().catch(() => null);
+      if (!srvRes.ok || !srvJson?.data?.url) throw new Error(`HTTP ${srvRes.status}`);
+      const form = new FormData();
+      if (srvJson.data?.serverAccessToken) form.append('serverAccessToken', srvJson.data.serverAccessToken);
+      form.append('file', fileBlob, fileName);
+      const upRes = await fetch(srvJson.data.url, {
+        method: 'POST',
+        headers,
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const upJson = await upRes.json().catch(() => null);
+      if (upRes.ok && upJson?.data?.url) uploadedUrl = upJson.data.url;
+      else throw new Error(`HTTP ${upRes.status}`);
+    } else if (hostId === 'tommoteam') {
+      const form = new FormData();
+      form.append('files[]', fileBlob, fileName);
+      const res = await fetch('https://tommo.team/upload.php', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.files?.[0]?.url) uploadedUrl = data.files[0].url;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'uploadlurkmorecom') {
+      const form = new FormData();
+      form.append('files[]', fileBlob, fileName);
+      const res = await fetch('https://upload.lurkmore.com/upload.php', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.files?.[0]?.url) uploadedUrl = data.files[0].url;
+      else throw new Error(`HTTP ${res.status}`);
+    } else if (hostId === 'filetmpcom') {
+      const idRes = await fetch(`https://filetmp.com/upload/genid?_=${Date.now()}`, {
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        signal: AbortSignal.timeout(8_000),
+      });
+      const idJson = await idRes.json().catch(() => null);
+      if (!idRes.ok || !idJson?.id) throw new Error(`HTTP ${idRes.status}`);
+      const form = new FormData();
+      form.append('file', fileBlob, fileName);
+      form.append('id', idJson.id);
+      const upRes = await fetch('https://filetmp.com/upload', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      if (upRes.ok) uploadedUrl = `https://filetmp.com/${encodeURIComponent(idJson.id)}`;
+      else throw new Error(`HTTP ${upRes.status}`);
+    } else {
+      return { hostId, ok: false, error: 'Host tidak didukung pada mode fan-out container.' };
+    }
+
+    if (!uploadedUrl) throw new Error('Endpoint tidak mengembalikan tautan unduhan');
+    return {
+      hostId,
+      ok: true,
+      url: uploadedUrl,
+      latencyMs: Date.now() - startedAt,
+    };
+  } catch (err) {
+    return {
+      hostId,
+      ok: false,
+      latencyMs: Date.now() - startedAt,
+      error: err instanceof Error ? err.message : 'Gagal mengunggah ke mirror',
+    };
+  }
+}
+
+const server = http.createServer(async (req, res) => {
   if (req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(
       JSON.stringify({
         ok: true,
         worker: 'vzshares-fanout-container',
+        version: '2.0',
+        capabilities: ['disk_streaming_fanout'],
         authMode: process.env.ALLOW_CF_INTERNAL_CONTAINER === '0' ? 'bearer_strict' : 'cf_internal_or_bearer',
       })
     );
@@ -49,12 +591,102 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (req.url === '/fanout' && req.method === 'POST') {
+    let tmpPath = null;
+    try {
+      const body = await readJsonBody(req);
+      const {
+        uploadId,
+        appUrl,
+        fileName = 'berkas.bin',
+        mimeType = 'application/octet-stream',
+        totalChunks = 0,
+        hostIds = [],
+        userApiKeys = {},
+      } = body;
+
+      if (!uploadId || !appUrl || !Number.isInteger(totalChunks) || totalChunks <= 0 || !Array.isArray(hostIds) || hostIds.length === 0) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Invalid /fanout parameters.' }));
+        return;
+      }
+
+      const authHeaders = {};
+      if (process.env.AZURE_FANOUT_WORKER_SECRET) {
+        authHeaders.Authorization = `Bearer ${process.env.AZURE_FANOUT_WORKER_SECRET}`;
+      } else if (req.headers.authorization) {
+        authHeaders.Authorization = req.headers.authorization;
+      }
+      if (req.headers['x-vz-internal-secret']) {
+        authHeaders['X-VZ-Internal-Secret'] = req.headers['x-vz-internal-secret'];
+      }
+
+      const assembled = await streamChunksToTempFile({
+        appUrl,
+        uploadId,
+        totalChunks,
+        authHeaders,
+      });
+      tmpPath = assembled.tmpPath;
+
+      // File-backed Blob (Node 22 native): streams from /tmp without loading large files into RAM!
+      const fileBlob = await fs.openAsBlob(tmpPath, { type: mimeType || 'application/octet-stream' });
+
+      const uniqueHosts = Array.from(new Set(hostIds)).slice(0, 20);
+      const outcomes = new Array(uniqueHosts.length);
+      let cursor = 0;
+      const concurrency = Math.min(3, uniqueHosts.length);
+
+      await Promise.all(
+        Array.from({ length: concurrency }, async () => {
+          while (true) {
+            const idx = cursor;
+            cursor += 1;
+            if (idx >= uniqueHosts.length) break;
+            const hostId = uniqueHosts[idx];
+            outcomes[idx] = await uploadSingleMirror({
+              hostId,
+              fileBlob,
+              tmpPath,
+              fileName,
+              mimeType,
+              apiKey: userApiKeys?.[hostId],
+            });
+          }
+        })
+      );
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          sha256: assembled.sha256,
+          fileSizeBytes: assembled.fileSizeBytes,
+          outcomes,
+        })
+      );
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Container fan-out failed.',
+        })
+      );
+    } finally {
+      if (tmpPath) {
+        await fsp.unlink(tmpPath).catch(() => {});
+      }
+    }
+    return;
+  }
+
   res.writeHead(200, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ ok: true, ready: true }));
+  res.end(JSON.stringify({ ok: true, ready: true, version: '2.0' }));
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`VZ Shares fan-out container listening on :${PORT}`);
+  console.log(`VZ Shares fan-out container v2.0 listening on :${PORT}`);
 });
 EOF
 

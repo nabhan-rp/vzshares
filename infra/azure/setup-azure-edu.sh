@@ -45,6 +45,19 @@ echo "==> [3/6] Membuat Resource Group '${RESOURCE_GROUP}' di region '${AZURE_LO
 az group create --name "${RESOURCE_GROUP}" --location "${AZURE_LOCATION}" --output none
 
 AZURE_FANOUT_WORKER_SECRET="${AZURE_FANOUT_WORKER_SECRET:-$(openssl rand -hex 32)}"
+EXISTING_CONTAINER_ENV_ID="${EXISTING_CONTAINER_ENV_ID:-}"
+
+if [[ -z "${EXISTING_CONTAINER_ENV_ID}" ]]; then
+  EXISTING_CONTAINER_ENV_ID="$(az resource list \
+    --resource-type "Microsoft.App/managedEnvironments" \
+    --query "[?location=='${AZURE_LOCATION}'].id | [0]" \
+    -o tsv 2>/dev/null || true)"
+fi
+
+if [[ -n "${EXISTING_CONTAINER_ENV_ID}" ]]; then
+  echo "    Menggunakan Container Apps Environment yang sudah ada di '${AZURE_LOCATION}':"
+  echo "    ${EXISTING_CONTAINER_ENV_ID}"
+fi
 
 echo "==> [4/6] Men-deploy Azure Container App 'vzshares-fanout' (Consumption · minReplicas: 0 · GHCR tanpa ACR)..."
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -58,6 +71,7 @@ DEPLOY_OUTPUT="$(az deployment group create \
     imageTag="${IMAGE_TAG}" \
     fanoutWorkerSecret="${AZURE_FANOUT_WORKER_SECRET}" \
     ghcrToken="${GHCR_TOKEN}" \
+    existingContainerEnvId="${EXISTING_CONTAINER_ENV_ID}" \
   --query "properties.outputs" \
   -o json)"
 

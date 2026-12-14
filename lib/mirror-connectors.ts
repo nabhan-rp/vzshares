@@ -22,13 +22,22 @@ export interface HostUploadOutcome {
   error?: string;
 }
 
-const UPLOAD_TIMEOUT_MS = 12_000;
+const UPLOAD_TIMEOUT_MS = 45_000;
 const PROBE_TIMEOUT_MS = 6_500;
 const USER_AGENT = 'VZShares-LinkChecker/1.0 (+https://shares.vz.gay)';
 
+function toZeroCopyBytes(fileBuffer: Buffer): Uint8Array<ArrayBuffer> {
+  return new Uint8Array(
+    fileBuffer.buffer as ArrayBuffer,
+    fileBuffer.byteOffset,
+    fileBuffer.byteLength
+  );
+}
+
 async function uploadToSingleHost(
   hostId: string,
-  fileBuffer: Buffer,
+  fileBytes: Uint8Array<ArrayBuffer>,
+  sharedBlob: Blob,
   fileName: string,
   mimeType: string,
   apiKey?: string
@@ -39,7 +48,7 @@ async function uploadToSingleHost(
   const retention = host?.retention ?? '30 hari';
   const startedAt = Date.now();
 
-  const makeBlob = () => new Blob([new Uint8Array(fileBuffer)], { type: mimeType || 'application/octet-stream' });
+  const makeBlob = () => sharedBlob;
 
   try {
     let uploadedUrl: string | null = null;
@@ -56,7 +65,7 @@ async function uploadToSingleHost(
       const res = await fetch(`${baseUrl}/api/viking/legacy-upload`, {
         method: 'POST',
         headers,
-        body: new Uint8Array(fileBuffer),
+        body: fileBytes,
         signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
       });
 
@@ -282,7 +291,7 @@ async function uploadToSingleHost(
       const res = await fetch(`https://pixeldrain.com/api/file/${encodeURIComponent(fileName)}`, {
         method: 'PUT',
         headers,
-        body: new Uint8Array(fileBuffer),
+        body: fileBytes,
         signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
       });
       const data = (await res.json()) as { id?: string; message?: string };
@@ -323,7 +332,7 @@ async function uploadToSingleHost(
       const res = await fetch(`https://w.buzzheavier.com/${encodeURIComponent(fileName)}`, {
         method: 'PUT',
         headers,
-        body: new Uint8Array(fileBuffer),
+        body: fileBytes,
         signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
       });
       const data = (await res.json()) as { data?: { id?: string } };
@@ -337,7 +346,7 @@ async function uploadToSingleHost(
       const res = await fetch(`https://filebin.net/${binId}/${encodeURIComponent(fileName)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/octet-stream' },
-        body: new Uint8Array(fileBuffer),
+        body: fileBytes,
         signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
       });
       if (res.ok) {
@@ -348,7 +357,7 @@ async function uploadToSingleHost(
     } else if (hostId === 'bashuploadcom') {
       const res = await fetch(`https://bashupload.com/${encodeURIComponent(fileName)}`, {
         method: 'PUT',
-        body: new Uint8Array(fileBuffer),
+        body: fileBytes,
         signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
       });
       const text = await res.text();
@@ -392,7 +401,7 @@ async function uploadToSingleHost(
         `https://tempfiles.ninja/api/upload?filename=${encodeURIComponent(fileName)}`,
         {
           method: 'POST',
-          body: new Uint8Array(fileBuffer),
+          body: fileBytes,
           signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
         }
       );
@@ -405,7 +414,7 @@ async function uploadToSingleHost(
     } else if (hostId === 'cvsh') {
       const res = await fetch(`https://c-v.sh/${encodeURIComponent(fileName)}`, {
         method: 'PUT',
-        body: new Uint8Array(fileBuffer),
+        body: fileBytes,
         signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
       });
       const text = (await res.text()).trim();
@@ -418,7 +427,7 @@ async function uploadToSingleHost(
     } else if (hostId === 'nopastenet') {
       const res = await fetch('https://nopaste.net/', {
         method: 'PUT',
-        body: new Uint8Array(fileBuffer),
+        body: fileBytes,
         signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
       });
       const text = (await res.text()).trim();
@@ -675,17 +684,41 @@ async function uploadToSingleHost(
 
 export async function fanoutUploadToMirrors(input: FanoutUploadInput): Promise<HostUploadOutcome[]> {
   const uniqueHosts = Array.from(new Set(input.hostIds)).slice(0, 20);
-  return Promise.all(
-    uniqueHosts.map((hostId) =>
-      uploadToSingleHost(
+  if (uniqueHosts.length === 0) return [];
+
+  const fileBytes = toZeroCopyBytes(input.fileBuffer);
+  const sharedBlob = new Blob([fileBytes], {
+    type: input.mimeType || 'application/octet-stream',
+  });
+
+  // Memory-safe concurrency ceiling for 128 MB Cloudflare Workers:
+  // <= 4 MiB -> 4 parallel; <= 12 MiB -> 2 parallel; > 12 MiB -> sequential (1 at a time)
+  const sizeBytes = fileBytes.byteLength;
+  const concurrency =
+    sizeBytes <= 4 * 1024 * 1024 ? 4 : sizeBytes <= 12 * 1024 * 1024 ? 2 : 1;
+
+  const results: HostUploadOutcome[] = new Array(uniqueHosts.length);
+  let cursor = 0;
+
+  const workers = Array.from({ length: Math.min(concurrency, uniqueHosts.length) }, async () => {
+    while (true) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= uniqueHosts.length) break;
+      const hostId = uniqueHosts[idx];
+      results[idx] = await uploadToSingleHost(
         hostId,
-        input.fileBuffer,
+        fileBytes,
+        sharedBlob,
         input.fileName,
         input.mimeType,
         input.userApiKeys?.[hostId]
-      )
-    )
-  );
+      );
+    }
+  });
+
+  await Promise.all(workers);
+  return results;
 }
 
 /**

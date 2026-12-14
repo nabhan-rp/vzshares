@@ -26,6 +26,8 @@ export interface KVNamespaceLike {
 
 export interface R2ObjectBodyLike {
   arrayBuffer(): Promise<ArrayBuffer>;
+  body?: ReadableStream<Uint8Array> | null;
+  size?: number;
 }
 
 export interface R2UploadedPartLike {
@@ -47,7 +49,7 @@ export interface R2MultipartUploadLike {
 export interface R2BucketLike {
   put(
     key: string,
-    value: ArrayBuffer | Uint8Array | string,
+    value: ArrayBuffer | Uint8Array | ReadableStream<Uint8Array> | string,
     options?: { httpMetadata?: { contentType?: string } }
   ): Promise<unknown>;
   get(key: string): Promise<R2ObjectBodyLike | null>;
@@ -88,6 +90,12 @@ export interface CloudflareBindings {
   VZACCOUNTS?: ServiceBindingLike;
   VZDESK_SERVICE?: ServiceBindingLike;
   VZLIBRARY_SERVICE?: ServiceBindingLike;
+  APP_URL?: string;
+  AZURE_FANOUT_WORKER_URL?: string;
+  AZURE_FANOUT_WORKER_SECRET?: string;
+  INTERNAL_RPC_SECRET?: string;
+  FANOUT_ROUTING_MODE?: string;
+  FANOUT_REQUEST_TIMEOUT_MS?: string;
 }
 
 const CF_CONTEXT_SYMBOL = Symbol.for('__cloudflare-context__');

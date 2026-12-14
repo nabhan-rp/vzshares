@@ -1,11 +1,14 @@
+import { timingSafeEqual } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import {
   abortTransitSession,
   authenticateBearerToken,
   getTransitSession,
   initTransitSession,
+  readTransitChunkStream,
   storeTransitChunk,
 } from '@/lib/account-vault';
+import { getCloudflareBindings } from '@/lib/cf-env';
 import {
   clampTransitChunkBytes,
   computeEffectiveUploadLimit,
@@ -14,6 +17,79 @@ import {
   R2_TRANSIT_MAX_BYTES,
 } from '@/lib/upload-router';
 import { getSessionFromRequest, isSameOriginMutation } from '@/lib/vz-accounts';
+
+function constantTimeMatch(provided: string, expected: string): boolean {
+  if (!provided || !expected) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+function isAuthorizedInternalContainer(req: NextRequest): boolean {
+  const cfEnv = getCloudflareBindings();
+  const fanoutSecret = (
+    process.env.AZURE_FANOUT_WORKER_SECRET ||
+    cfEnv.AZURE_FANOUT_WORKER_SECRET ||
+    ''
+  ).trim();
+  const rpcSecret = (
+    process.env.INTERNAL_RPC_SECRET ||
+    cfEnv.INTERNAL_RPC_SECRET ||
+    ''
+  ).trim();
+
+  const authHeader = (req.headers.get('authorization') || '').trim();
+  const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (bearerMatch && fanoutSecret && constantTimeMatch(bearerMatch[1].trim(), fanoutSecret)) {
+    return true;
+  }
+
+  const internalHeader = (
+    req.headers.get('x-vz-internal-secret') ||
+    req.headers.get('x-vz-service-secret') ||
+    ''
+  ).trim();
+  if (internalHeader && rpcSecret && constantTimeMatch(internalHeader, rpcSecret)) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Authenticated zero-buffer R2 chunk stream for Hybrid Container fan-out workers
+ * (Azure Container Apps & Cloudflare Containers), following VZ Convert's zero-RAM pattern.
+ */
+export async function GET(req: NextRequest) {
+  if (!isAuthorizedInternalContainer(req)) {
+    return NextResponse.json({ error: 'Tidak memiliki izin akses stream transit.' }, { status: 401 });
+  }
+
+  const uploadId = (req.nextUrl.searchParams.get('uploadId') || '').trim();
+  const chunkIndex = Number(req.nextUrl.searchParams.get('chunkIndex'));
+  if (!uploadId || !Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= MAX_R2_UPLOAD_PARTS) {
+    return NextResponse.json({ error: 'Parameter uploadId atau chunkIndex tidak valid.' }, { status: 400 });
+  }
+
+  const chunk = await readTransitChunkStream(uploadId, chunkIndex);
+  if (!chunk) {
+    return NextResponse.json({ error: 'Potongan berkas tidak ditemukan.' }, { status: 404 });
+  }
+
+  const headers = new Headers({
+    'Content-Type': 'application/octet-stream',
+    'Cache-Control': 'private, no-store',
+  });
+  if (chunk.size > 0) {
+    headers.set('Content-Length', String(chunk.size));
+  }
+
+  return new Response(chunk.body as BodyInit, {
+    status: 200,
+    headers,
+  });
+}
 
 export async function POST(req: NextRequest) {
   const bearer = await authenticateBearerToken(req.headers.get('authorization'));
@@ -120,8 +196,8 @@ export async function PUT(req: NextRequest) {
     return NextResponse.json({ error: 'Anda tidak memiliki izin mengakses sesi unggahan ini.' }, { status: 403 });
   }
 
-  const rawBytes = Buffer.from(await req.arrayBuffer());
-  if (rawBytes.length === 0 || rawBytes.length > DESKTOP_CHUNK_BYTES) {
+  const rawBytes = new Uint8Array(await req.arrayBuffer());
+  if (rawBytes.byteLength === 0 || rawBytes.byteLength > DESKTOP_CHUNK_BYTES) {
     return NextResponse.json({ error: 'Ukuran potongan berkas tidak valid.' }, { status: 413 });
   }
 

@@ -782,16 +782,31 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
       }),
     });
 
-    const initData = (await initRes.json()) as {
+    const safeParseJson = <T,>(rawText: string): T | null => {
+      if (!rawText || !rawText.trim()) return null;
+      try {
+        return JSON.parse(rawText) as T;
+      } catch {
+        return null;
+      }
+    };
+
+    const initText = await initRes.text().catch(() => '');
+    const initData = safeParseJson<{
       uploadId?: string;
       chunkSize?: number;
       totalChunks?: number;
       error?: string;
-    };
+    }>(initText) ?? {};
     if (!initRes.ok || !initData.uploadId) {
       return {
         outcomes: [],
-        error: initData.error || t('Gagal memulai unggahan bertahap.', 'Failed to initialize chunked upload.'),
+        error:
+          initData.error ||
+          t(
+            `Gagal memulai unggahan bertahap (HTTP ${initRes.status}).`,
+            `Failed to initialize chunked upload (HTTP ${initRes.status}).`
+          ),
       };
     }
 
@@ -953,11 +968,14 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
       });
       activeTransitUploadIdRef.current = null;
 
-      const data = (await completeRes.json()) as {
-        bundle?: PublicShareBundle;
-        outcomes?: UploadOutcome[];
-        error?: string;
-      };
+      const completeText = await completeRes.text().catch(() => '');
+      const data =
+        safeParseJson<{
+          bundle?: PublicShareBundle;
+          outcomes?: UploadOutcome[];
+          error?: string;
+        }>(completeText) ?? {};
+
       if (data.outcomes) {
         const outcomeMap = new Map(data.outcomes.map((o) => [o.hostId, o]));
         updateHostTelemetry(params.hostIds, (h) => {
@@ -981,10 +999,22 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
         });
       }
       setUploadProgressPct(100);
+      const fallbackError = completeRes.ok
+        ? undefined
+        : data.error ||
+          (completeRes.status === 503 || completeRes.status === 502 || completeRes.status === 524
+            ? t(
+                `Server fan-out melampaui batas waktu atau sumber daya (HTTP ${completeRes.status}). Coba ulangi atau pilih mirror unggah langsung.`,
+                `Fan-out server hit a timeout or resource limit (HTTP ${completeRes.status}). Please retry or choose direct-upload mirrors.`
+              )
+            : t(
+                `Gagal menyelesaikan distribusi mirror (HTTP ${completeRes.status}).`,
+                `Failed to complete mirror distribution (HTTP ${completeRes.status}).`
+              ));
       return {
         bundle: params.createBundleOnServer ? data.bundle : undefined,
         outcomes: data.outcomes || [],
-        error: completeRes.ok ? undefined : data.error,
+        error: fallbackError,
       };
     } catch (err) {
       activeTransitUploadIdRef.current = null;
@@ -1319,11 +1349,19 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
               },
             });
 
-            const data = (JSON.parse(xhrRes.responseText || '{}')) as {
+            let data: {
               bundle?: PublicShareBundle;
               outcomes?: UploadOutcome[];
               error?: string;
-            };
+            } = {};
+            try {
+              if (xhrRes.responseText && xhrRes.responseText.trim()) {
+                data = JSON.parse(xhrRes.responseText) as typeof data;
+              }
+            } catch {
+              data = {};
+            }
+
             if (data.outcomes) {
               collectedOutcomes.push(...data.outcomes);
               const outcomeMap = new Map(data.outcomes.map((o) => [o.hostId, o]));
@@ -1351,9 +1389,22 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
               finalBundle = data.bundle;
             } else if (!xhrRes.ok && directSucceededMirrors.length === 0) {
               setUploadOutcomes(collectedOutcomes);
-              setErrorMsg(
-                data.error || t('Gagal mengunggah ke mirror publik.', 'Failed to upload to public mirrors.')
-              );
+              const httpHint =
+                xhrRes.status === 413
+                  ? t(
+                      'Ukuran berkas terlalu besar untuk relay langsung (HTTP 413).',
+                      'File size is too large for direct relay (HTTP 413).'
+                    )
+                  : xhrRes.status === 502 || xhrRes.status === 503 || xhrRes.status === 524
+                    ? t(
+                        `Server relay mengalami batas waktu/memori saat mengunggah ke mirror (HTTP ${xhrRes.status}). Coba ulangi atau kurangi jumlah mirror sekaligus.`,
+                        `Relay server hit a timeout/memory limit while uploading to mirrors (HTTP ${xhrRes.status}). Please retry or reduce parallel mirrors.`
+                      )
+                    : t(
+                        `Gagal mengunggah ke mirror publik (HTTP ${xhrRes.status || 'network'}).`,
+                        `Failed to upload to public mirrors (HTTP ${xhrRes.status || 'network'}).`
+                      );
+              setErrorMsg(data.error || httpHint);
               return;
             }
           } else {
@@ -1412,10 +1463,22 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
               mirrors: allSucceeded,
             }),
           });
-          const regData = (await regRes.json()) as { bundle?: PublicShareBundle; error?: string };
+          const regText = await regRes.text().catch(() => '');
+          let regData: { bundle?: PublicShareBundle; error?: string } = {};
+          try {
+            if (regText.trim()) regData = JSON.parse(regText) as typeof regData;
+          } catch {
+            regData = {};
+          }
           if (!regRes.ok || !regData.bundle) {
             setUploadOutcomes(collectedOutcomes);
-            setErrorMsg(regData.error || t('Gagal menyimpan bundel mirror.', 'Failed to save mirror bundle.'));
+            setErrorMsg(
+              regData.error ||
+                t(
+                  `Gagal menyimpan bundel mirror (HTTP ${regRes.status}).`,
+                  `Failed to save mirror bundle (HTTP ${regRes.status}).`
+                )
+            );
             return;
           }
           finalBundle = regData.bundle;
@@ -1434,8 +1497,14 @@ export function UploadWorkbench({ initialBundles }: { initialBundles: PublicShar
         if (err instanceof DOMException && err.name === 'AbortError') {
           setErrorMsg(t('Unggahan dibatalkan oleh pengguna.', 'Upload cancelled by user.'));
         } else {
+          const detail = err instanceof Error && err.message && err.message !== 'NETWORK_UPLOAD_ERROR'
+            ? ` (${err.message})`
+            : '';
           setErrorMsg(
-            t('Terjadi gangguan jaringan saat menghubungi server.', 'Network error while creating share bundle.')
+            t(
+              `Terjadi gangguan koneksi saat mengirim berkas ke server${detail}.`,
+              `Connection interrupted while uploading file to server${detail}.`
+            )
           );
         }
       } finally {
