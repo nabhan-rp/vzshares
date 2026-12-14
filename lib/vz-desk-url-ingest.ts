@@ -388,7 +388,6 @@ async function fetchAllowlistedVzEndpoint(params: {
   hostSpec: VzEcosystemHostSpec;
   fetchImpl?: typeof fetch;
   serviceFetcher?: ServiceBindingLike;
-  ecosystemApiKey?: string;
 }): Promise<{ response: Response; finalUrl: string } | { errorStatus: number; errorMessage: string }> {
   const { VZDESK_SERVICE, VZLIBRARY_SERVICE } = getCloudflareBindings();
   const activeBinding =
@@ -412,9 +411,9 @@ async function fetchAllowlistedVzEndpoint(params: {
       Accept: 'application/json, application/vnd.vzdesk.doc+zip, application/zip, application/octet-stream;q=0.9',
       'User-Agent': 'VZ-Shares-Ingest/1.0 (+https://shares.vz.gay)',
     };
-    const ecoKey = params.ecosystemApiKey || process.env.VZ_ECOSYSTEM_API_KEY;
-    if (ecoKey) {
-      headers['X-VZ-Ecosystem-Key'] = ecoKey;
+    const rpcSecret = process.env.INTERNAL_RPC_SECRET;
+    if (rpcSecret) {
+      headers['X-VZ-Internal-Secret'] = rpcSecret;
     }
 
     const controller = new AbortController();
@@ -576,7 +575,6 @@ export async function ingestVzDeskLinkToPackage(params: {
   rawUrl: string;
   fetchImpl?: typeof fetch;
   serviceFetcher?: ServiceBindingLike;
-  ecosystemApiKey?: string;
   maxBytes?: number;
 }): Promise<VzDeskUrlIngestResult> {
   const maxBytes = Math.min(params.maxBytes ?? MAX_VZ_URL_INGEST_BYTES, MAX_VZ_URL_INGEST_BYTES);
@@ -613,7 +611,6 @@ export async function ingestVzDeskLinkToPackage(params: {
       hostSpec,
       fetchImpl: params.fetchImpl,
       serviceFetcher: params.serviceFetcher,
-      ecosystemApiKey: params.ecosystemApiKey,
     });
 
     if ('errorStatus' in attempt) {

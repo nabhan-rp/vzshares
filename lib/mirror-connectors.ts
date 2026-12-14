@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { getCloudflareBindings } from './cf-env';
 import { HOST_MAP } from './hosts-registry';
 import {
   classifyHttpStatus,
@@ -46,7 +45,7 @@ async function uploadToSingleHost(
     let uploadedUrl: string | null = null;
 
     if (hostId === 'vzfiles') {
-      const { VZFILES } = getCloudflareBindings();
+      // VZ Files (files.vz.gay) runs on Cloudflare Pages (Pages Functions), so always call via HTTPS
       const baseUrl = (process.env.VZFILES_BASE_URL || 'https://files.vz.gay').replace(/\/+$/, '');
       const headers: Record<string, string> = {
         'Content-Type': mimeType || 'application/octet-stream',
@@ -54,16 +53,12 @@ async function uploadToSingleHost(
       };
       if (apiKey) headers['x-user-hash'] = apiKey;
 
-      const reqInit: RequestInit = {
+      const res = await fetch(`${baseUrl}/api/viking/legacy-upload`, {
         method: 'POST',
         headers,
         body: new Uint8Array(fileBuffer),
         signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
-      };
-
-      const res = VZFILES
-        ? await VZFILES.fetch('https://vzfiles.internal/api/viking/legacy-upload', reqInit)
-        : await fetch(`${baseUrl}/api/viking/legacy-upload`, reqInit);
+      });
 
       const data = (await res.json().catch(() => null)) as {
         url?: string;
@@ -75,7 +70,7 @@ async function uploadToSingleHost(
       if (res.ok && (data?.url || data?.data?.url)) {
         uploadedUrl = data.url || data.data?.url || null;
       } else if (res.ok && data?.hash) {
-        uploadedUrl = `https://vikingfile.com/f/${data.hash}`;
+        uploadedUrl = `${baseUrl}/?f=${encodeURIComponent(data.hash)}`;
       } else {
         throw new Error(data?.error || `HTTP ${res.status}`);
       }

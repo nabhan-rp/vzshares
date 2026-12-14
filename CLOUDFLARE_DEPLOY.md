@@ -48,12 +48,8 @@ npx wrangler queues create vz-shares-fanout
 npx wrangler queues create vz-shares-link-checks
 ```
 
-### E. Service Bindings Cross-Worker Ekosistem VZ (Opsional)
-`WORKER_SELF_REFERENCE -> vzshares` aktif secara bawaan untuk OpenNext. Binding lintas-Worker lain (`VZACCOUNTS`, `VZFILES`, `VZDESK_SERVICE`, `VZLIBRARY_SERVICE`) di-comment pada `wrangler.toml` agar deploy tidak gagal dengan galat `10143` jika Worker tersebut belum dibuat di akun Cloudflare Anda—VZ Shares otomatis memakai fallback HTTPS publik (`https://accounts.vz.gay`, `https://files.vz.gay`, `https://desk.vz.gay`). Aktifkan kembali baris `[[services]]` terkait setelah Worker-nya tersedia di akun yang sama:
-- `VZACCOUNTS` -> `vzaccounts`
-- `VZFILES` -> `vzfiles`
-- `VZDESK_SERVICE` -> `vzdesk` (verifikasi kebijakan 6-matriks `.vz*` live)
-- `VZLIBRARY_SERVICE` -> `vzlibrary`
+### E. Service Bindings Cross-Worker Ekosistem VZ
+`WORKER_SELF_REFERENCE -> vzshares`, `VZACCOUNTS -> vzaccounts`, `VZDESK_SERVICE -> vzdesk`, dan `VZLIBRARY_SERVICE -> vzlibrary` aktif di `wrangler.toml` untuk komunikasi internal lintas-Worker tanpa egress (dengan autentikasi `INTERNAL_RPC_SECRET` melalui header `X-VZ-Internal-Secret` sesuai standar `vzaccounts`). Khusus **VZ Files (`files.vz.gay`)** berjalan di **Cloudflare Pages** (bukan Worker), sehingga selalu diakses langsung via `VZFILES_BASE_URL = "https://files.vz.gay"`.
 
 ---
 
@@ -69,9 +65,9 @@ openssl rand -hex 32 | npx wrangler secret put VAULT_ENCRYPTION_KEY
 # 2. OIDC Client Secret dari https://accounts.vz.gay (mengaktifkan strict OIDC & menonaktifkan sandbox)
 npx wrangler secret put VZACCOUNTS_CLIENT_SECRET
 
-# 3. Kunci autentikasi Cron & komunikasi internal antar layanan VZ
+# 3. Kunci autentikasi Cron & RPC internal ekosistem VZ (wajib sama dengan INTERNAL_RPC_SECRET di vzaccounts)
 openssl rand -hex 32 | npx wrangler secret put CRON_SECRET
-npx wrangler secret put VZ_ECOSYSTEM_API_KEY
+npx wrangler secret put INTERNAL_RPC_SECRET
 ```
 
 ---

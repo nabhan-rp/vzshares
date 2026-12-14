@@ -40,9 +40,9 @@ export async function verifyVzPackageWithServiceBinding(
     const headers: Record<string, string> = {
       Accept: 'application/json',
     };
-    const ecoKey = process.env.VZ_ECOSYSTEM_API_KEY;
-    if (ecoKey) {
-      headers['X-VZ-Ecosystem-Key'] = ecoKey;
+    const rpcSecret = process.env.INTERNAL_RPC_SECRET;
+    if (rpcSecret) {
+      headers['X-VZ-Internal-Secret'] = rpcSecret;
     }
 
     const baseUrl = (process.env.VZDESK_BASE_URL || 'https://desk.vz.gay').replace(/\/+$/, '');

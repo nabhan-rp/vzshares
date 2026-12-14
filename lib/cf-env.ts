@@ -2,7 +2,7 @@
  * Lightweight typed Cloudflare Workers runtime binding accessor.
  * Resolves D1 (DB), KV (SHARE_CACHE), R2 (TRANSIT_BUCKET), Queues
  * (SHARES_FANOUT_QUEUE, LINK_CHECK_QUEUE), Durable Objects
- * (FANOUT_COORDINATOR, FANOUT_CONTAINER), and Service Bindings (VZACCOUNTS, VZFILES)
+ * (FANOUT_COORDINATOR, FANOUT_CONTAINER), and cross-Worker Service Bindings (VZACCOUNTS, VZDESK_SERVICE, VZLIBRARY_SERVICE)
  * when running under @opennextjs/cloudflare, returning undefined fields in local Node dev.
  */
 
@@ -86,7 +86,6 @@ export interface CloudflareBindings {
   FANOUT_COORDINATOR?: DurableObjectNamespaceLike;
   FANOUT_CONTAINER?: DurableObjectNamespaceLike;
   VZACCOUNTS?: ServiceBindingLike;
-  VZFILES?: ServiceBindingLike;
   VZDESK_SERVICE?: ServiceBindingLike;
   VZLIBRARY_SERVICE?: ServiceBindingLike;
 }

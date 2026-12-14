@@ -98,24 +98,20 @@ crons = ["*/15 * * * *"]
 binding = "WORKER_SELF_REFERENCE"
 service = "vzshares"
 
-# Opsional: aktifkan kembali binding di bawah ini hanya setelah Worker terkait
-# (vzaccounts, vzfiles, vzdesk, vzlibrary) sudah ter-deploy di akun Cloudflare yang sama.
-# Jika tidak diaktifkan, VZ Shares otomatis memakai endpoint HTTPS publik (vz.gay).
-# [[services]]
-# binding = "VZACCOUNTS"
-# service = "vzaccounts"
-#
-# [[services]]
-# binding = "VZFILES"
-# service = "vzfiles"
-#
-# [[services]]
-# binding = "VZDESK_SERVICE"
-# service = "vzdesk"
-#
-# [[services]]
-# binding = "VZLIBRARY_SERVICE"
-# service = "vzlibrary"
+# Cross-Worker Service Bindings ekosistem VZ (zero-egress internal RPC; terautentikasi via INTERNAL_RPC_SECRET / X-VZ-Internal-Secret).
+# Catatan: VZ Files (files.vz.gay) berjalan di Cloudflare Pages (bukan Worker),
+# sehingga selalu diakses langsung melalui variabel VZFILES_BASE_URL ("https://files.vz.gay").
+[[services]]
+binding = "VZACCOUNTS"
+service = "vzaccounts"
+
+[[services]]
+binding = "VZDESK_SERVICE"
+service = "vzdesk"
+
+[[services]]
+binding = "VZLIBRARY_SERVICE"
+service = "vzlibrary"
 
 # ── Public Non-Secret Environment Variables ──────────────────────────────────
 [vars]
@@ -148,7 +144,7 @@ HYBRID_SOFT_CAP_RATIO = "0.85"
 # - SESSION_SECRET
 # - VAULT_ENCRYPTION_KEY
 # - VZACCOUNTS_CLIENT_SECRET
-# - VZ_ECOSYSTEM_API_KEY
 # - CRON_SECRET
+# - INTERNAL_RPC_SECRET        (Wajib — harus sama dengan INTERNAL_RPC_SECRET di vzaccounts untuk autentikasi RPC internal via header X-VZ-Internal-Secret)
 # - AZURE_FANOUT_WORKER_URL    (e.g. https://vzshares-fanout.<region>.azurecontainerapps.io)
 # - AZURE_FANOUT_WORKER_SECRET
