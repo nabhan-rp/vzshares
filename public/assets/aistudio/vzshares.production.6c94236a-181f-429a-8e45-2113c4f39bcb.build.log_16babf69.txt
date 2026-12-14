@@ -1,0 +1,121 @@
+2026-12-14T19:58:42.801Z	Initializing build environment...
+2026-12-14T19:58:54.671Z	Success: Finished initializing build environment
+2026-12-14T19:58:55.140Z	Cloning repository...
+2026-12-14T19:58:56.354Z	Detected the following tools from environment: bun@1.4.4, nodejs@24.22.1
+2026-12-14T19:58:56.356Z	Restoring from dependencies cache
+2026-12-14T19:58:56.358Z	Restoring from build output cache
+2026-12-14T19:58:57.946Z	Success: Build output restored from build cache.
+2026-12-14T19:59:11.286Z	Success: Dependencies restored from build cache.
+2026-12-14T19:59:11.287Z	Installing project dependencies: bun install --frozen-lockfile
+2026-12-14T19:59:11.497Z	bun install v1.4.4 (38afee6c8)
+2026-12-14T19:59:13.818Z	
+2026-12-14T19:59:13.819Z	+ @tailwindcss/postcss@4.1.11
+2026-12-14T19:59:13.819Z	+ @tailwindcss/typography@0.5.20
+2026-12-14T19:59:13.819Z	+ @types/node@20.19.43
+2026-12-14T19:59:13.819Z	+ @types/react@19.3.3
+2026-12-14T19:59:13.819Z	+ @types/react-dom@19.3.0
+2026-12-14T19:59:13.819Z	+ eslint@9.39.1
+2026-12-14T19:59:13.819Z	+ eslint-config-next@16.0.8
+2026-12-14T19:59:13.819Z	+ firebase-tools@15.39.0
+2026-12-14T19:59:13.819Z	+ tailwindcss@4.1.11
+2026-12-14T19:59:13.819Z	+ tw-animate-css@1.4.0
+2026-12-14T19:59:13.819Z	+ typescript@5.9.3
+2026-12-14T19:59:13.819Z	+ @google/genai@2.32.0
+2026-12-14T19:59:13.819Z	+ @hookform/resolvers@5.9.2
+2026-12-14T19:59:13.820Z	+ @opennextjs/cloudflare@1.21.0
+2026-12-14T19:59:13.820Z	+ autoprefixer@10.7.1
+2026-12-14T19:59:13.820Z	+ class-variance-authority@0.7.1
+2026-12-14T19:59:13.820Z	+ clsx@2.1.1
+2026-12-14T19:59:13.820Z	+ fflate@0.8.4
+2026-12-14T19:59:13.820Z	+ lucide-react@0.553.0
+2026-12-14T19:59:13.820Z	+ motion@12.43.0
+2026-12-14T19:59:13.820Z	+ next@15.5.29
+2026-12-14T19:59:13.820Z	+ postcss@8.5.35
+2026-12-14T19:59:13.820Z	+ react@19.3.1
+2026-12-14T19:59:13.820Z	+ react-dom@19.3.1
+2026-12-14T19:59:13.820Z	+ tailwind-merge@3.7.3
+2026-12-14T19:59:13.820Z	+ wrangler@4.173.1
+2026-12-14T19:59:13.820Z	
+2026-12-14T19:59:13.821Z	1056 packages installed [2.37s]
+2026-12-14T19:59:13.821Z	
+2026-12-14T19:59:13.821Z	Blocked 3 postinstalls. Run `bun pm untrusted` for details.
+2026-12-14T19:59:13.917Z	Executing user build command: npm run cf:build
+2026-12-14T19:59:14.276Z	
+2026-12-14T19:59:14.276Z	> ai-studio-applet@0.1.0 cf:build
+2026-12-14T19:59:14.276Z	> NODE_ENV=production OPENNEXT_BUILD=1 opennextjs-cloudflare build
+2026-12-14T19:59:14.277Z	
+2026-12-14T19:59:15.028Z	
+2026-12-14T19:59:15.028Z	┌─────────────────────────────┐
+2026-12-14T19:59:15.028Z	│ OpenNext — Cloudflare build │
+2026-12-14T19:59:15.028Z	└─────────────────────────────┘
+2026-12-14T19:59:15.028Z	
+2026-12-14T19:59:16.624Z	App directory: /opt/buildhome/repo
+2026-12-14T19:59:16.624Z	Next.js version : 15.5.29
+2026-12-14T19:59:16.626Z	@opennextjs/cloudflare version: 1.21.0
+2026-12-14T19:59:16.626Z	@opennextjs/aws version: 4.3.0
+2026-12-14T19:59:16.626Z	WARN workerd compatibility_date: 2026-03-01, consider updating your wrangler config to a more recent date to benefit from the latest features and fixes.
+2026-12-14T19:59:16.628Z	
+2026-12-14T19:59:16.628Z	┌─────────────────────────────────┐
+2026-12-14T19:59:16.628Z	│ OpenNext — Building Next.js app │
+2026-12-14T19:59:16.628Z	└─────────────────────────────────┘
+2026-12-14T19:59:16.628Z	
+2026-12-14T19:59:16.729Z	$ NODE_ENV=production next build
+2026-12-14T19:59:18.135Z	   ▲ Next.js 15.5.29
+2026-12-14T19:59:18.135Z	
+2026-12-14T19:59:18.198Z	   Creating an optimized production build ...
+2026-12-14T19:59:25.120Z	Failed to compile.
+2026-12-14T19:59:25.120Z	
+2026-12-14T19:59:25.120Z	./components/DashboardModals.tsx
+2026-12-14T19:59:25.120Z	Module not found: Can't resolve '@/lib/access-policy'
+2026-12-14T19:59:25.120Z	
+2026-12-14T19:59:25.120Z	https://nextjs.org/docs/messages/module-not-found
+2026-12-14T19:59:25.120Z	
+2026-12-14T19:59:25.120Z	Import trace for requested module:
+2026-12-14T19:59:25.120Z	./components/DashboardWorkspace.tsx
+2026-12-14T19:59:25.120Z	
+2026-12-14T19:59:25.120Z	./components/UploadWorkbench.tsx
+2026-12-14T19:59:25.120Z	Module not found: Can't resolve '@/lib/access-policy'
+2026-12-14T19:59:25.121Z	
+2026-12-14T19:59:25.121Z	https://nextjs.org/docs/messages/module-not-found
+2026-12-14T19:59:25.121Z	
+2026-12-14T19:59:25.121Z	./components/UploadWorkbench.tsx
+2026-12-14T19:59:25.121Z	Module not found: Can't resolve '@/lib/browser-sha256'
+2026-12-14T19:59:25.121Z	
+2026-12-14T19:59:25.121Z	https://nextjs.org/docs/messages/module-not-found
+2026-12-14T19:59:25.121Z	
+2026-12-14T19:59:25.121Z	./app/api/v1/shares/[slug]/resolve/route.ts
+2026-12-14T19:59:25.121Z	Module not found: Can't resolve '@/lib/access-policy'
+2026-12-14T19:59:25.121Z	
+2026-12-14T19:59:25.121Z	https://nextjs.org/docs/messages/module-not-found
+2026-12-14T19:59:25.121Z	
+2026-12-14T19:59:25.121Z	./app/api/v1/shares/[slug]/route.ts
+2026-12-14T19:59:25.121Z	Module not found: Can't resolve '@/lib/access-policy'
+2026-12-14T19:59:25.121Z	
+2026-12-14T19:59:25.121Z	https://nextjs.org/docs/messages/module-not-found
+2026-12-14T19:59:25.121Z	
+2026-12-14T19:59:25.122Z	
+2026-12-14T19:59:25.122Z	> Build failed because of webpack errors
+2026-12-14T19:59:25.179Z	error: script "build" exited with code 1
+2026-12-14T19:59:25.184Z	node:internal/errors:986
+2026-12-14T19:59:25.184Z	  const err = new Error(message);
+2026-12-14T19:59:25.184Z	              ^
+2026-12-14T19:59:25.184Z	
+2026-12-14T19:59:25.184Z	Error: Command failed: bun run build
+2026-12-14T19:59:25.184Z	    at genericNodeError (node:internal/errors:986:15)
+2026-12-14T19:59:25.184Z	    at wrappedFn (node:internal/errors:540:14)
+2026-12-14T19:59:25.184Z	    at checkExecSyncError (node:child_process:943:11)
+2026-12-14T19:59:25.184Z	    at Object.execSync (node:child_process:1015:15)
+2026-12-14T19:59:25.184Z	    at buildNextjsApp (file:///opt/buildhome/repo/node_modules/@opennextjs/aws/dist/build/buildNextApp.js:15:8)
+2026-12-14T19:59:25.184Z	    at build (file:///opt/buildhome/repo/node_modules/@opennextjs/cloudflare/dist/cli/build/build.js:70:9)
+2026-12-14T19:59:25.184Z	    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+2026-12-14T19:59:25.184Z	    at async buildCommand (file:///opt/buildhome/repo/node_modules/@opennextjs/cloudflare/dist/cli/commands/build.js:40:5) {
+2026-12-14T19:59:25.184Z	  status: 1,
+2026-12-14T19:59:25.184Z	  signal: null,
+2026-12-14T19:59:25.184Z	  output: [ null, null, null ],
+2026-12-14T19:59:25.185Z	  pid: 720,
+2026-12-14T19:59:25.185Z	  stdout: null,
+2026-12-14T19:59:25.185Z	  stderr: null
+2026-12-14T19:59:25.185Z	}
+2026-12-14T19:59:25.185Z	
+2026-12-14T19:59:25.185Z	Node.js v24.22.1
+2026-12-14T19:59:25.229Z	Failed: error occurred while running build command
